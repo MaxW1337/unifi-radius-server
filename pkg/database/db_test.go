@@ -494,4 +494,75 @@ func TestWebSessionsPersistence(t *testing.T) {
 	}
 }
 
+func TestUpdateClientUniFiAndSwitchInfoPreserveVLANAndStatus(t *testing.T) {
+	db := setupTestDB(t)
+
+	defVLAN := 1
+	c := &models.Client{
+		MACAddress: "AA:BB:CC:DD:EE:99",
+		AuthType:   models.AuthTypeMAB,
+		VLANID:     &defVLAN,
+		Status:     models.ClientStatusPending,
+	}
+	if err := db.CreateClient(c); err != nil {
+		t.Fatalf("CreateClient failed: %v", err)
+	}
+
+	// Simulate a stale snapshot loaded by UniFi Sync before admin approves & changes VLAN
+	staleSnapshot := *c
+	staleSnapshot.UniFiName = "Office Printer"
+	staleSnapshot.UniFiVendor = "HP"
+	staleSnapshot.UniFiIP = "192.168.20.55"
+	staleSnapshot.UniFiSwitchName = "USW-24"
+	staleSnapshot.UniFiSwitchPort = "7"
+	staleSnapshot.UniFiSwitchMAC = "11:22:33:44:55:66"
+	staleSnapshot.UniFiIsWired = true
+
+	// Admin approves and moves client to VLAN 20 concurrently
+	vlan20 := 20
+	c.Status = models.ClientStatusActive
+	c.VLANID = &vlan20
+	c.Description = "Admin description"
+	if err := db.UpdateClient(c); err != nil {
+		t.Fatalf("UpdateClient failed: %v", err)
+	}
+
+	// Stale UniFi sync writes enrichment fields only
+	if err := db.UpdateClientUniFiInfo(&staleSnapshot); err != nil {
+		t.Fatalf("UpdateClientUniFiInfo failed: %v", err)
+	}
+
+	got, err := db.GetClientByID(c.ID)
+	if err != nil {
+		t.Fatalf("GetClientByID failed: %v", err)
+	}
+	if got.Status != models.ClientStatusActive {
+		t.Errorf("Expected status active preserved, got %s", got.Status)
+	}
+	if got.VLANID == nil || *got.VLANID != 20 {
+		t.Errorf("Expected VLAN 20 preserved, got %v", got.VLANID)
+	}
+	if got.Description != "Admin description" {
+		t.Errorf("Expected description preserved, got %q", got.Description)
+	}
+	if got.UniFiName != "Office Printer" || got.UniFiSwitchPort != "7" || !got.UniFiIsWired {
+		t.Errorf("Expected UniFi info updated, got name=%q port=%q wired=%v", got.UniFiName, got.UniFiSwitchPort, got.UniFiIsWired)
+	}
+
+	// UpdateClientSwitchInfo must also preserve status & VLAN
+	if err := db.UpdateClientSwitchInfo(c.ID, "USW-48", "12", "AA:AA:AA:BB:BB:BB", true); err != nil {
+		t.Fatalf("UpdateClientSwitchInfo failed: %v", err)
+	}
+	got2, err := db.GetClientByID(c.ID)
+	if err != nil {
+		t.Fatalf("GetClientByID failed: %v", err)
+	}
+	if got2.VLANID == nil || *got2.VLANID != 20 || got2.Status != models.ClientStatusActive {
+		t.Errorf("Expected VLAN 20 and active preserved after switch update, got vlan=%v status=%s", got2.VLANID, got2.Status)
+	}
+	if got2.UniFiSwitchName != "USW-48" || got2.UniFiSwitchPort != "12" {
+		t.Errorf("Expected switch info updated, got %q port %q", got2.UniFiSwitchName, got2.UniFiSwitchPort)
+	}
+}
+
 

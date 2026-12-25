@@ -310,7 +310,7 @@ func (s *SyncService) enrichRegisteredClients(infoMap map[string]UniFiClientInfo
 		}
 
 		if changed {
-			if err := s.db.UpdateClient(&c); err == nil {
+			if err := s.db.UpdateClientUniFiInfo(&c); err == nil {
 				enrichedCount++
 			}
 		}

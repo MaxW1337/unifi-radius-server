@@ -914,6 +914,15 @@ func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 		s.publishLog(eventbus.LogLevelError, "CLIENTS", fmt.Sprintf("Fehler beim Aktualisieren von Client %d: %v", c.ID, err))
 	} else {
 		s.reloadRadiusCache()
+		vlanDesc := "Default VLAN"
+		if c.VLANID != nil && *c.VLANID > 0 {
+			vlanDesc = fmt.Sprintf("VLAN %d", *c.VLANID)
+		}
+		ident := c.MACAddress
+		if ident == "" {
+			ident = c.Username
+		}
+		s.publishLog(eventbus.LogLevelInfo, "CLIENTS", fmt.Sprintf("Client %s aktualisiert -> %s (Status: %s)", ident, vlanDesc, c.Status))
 	}
 
 	reconnect := r.FormValue("reconnect")
@@ -921,7 +930,8 @@ func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 	autoDisconnect := settings != nil && settings.AutoDisconnectOnChange
 
 	if reconnect == "1" || reconnect == "true" || autoDisconnect {
-		go s.executePortRestartOrReconnect(c)
+		cCopy := *c
+		go s.executePortRestartOrReconnect(&cCopy)
 	}
 
 	http.Redirect(w, r, "/clients", http.StatusSeeOther)
@@ -1106,7 +1116,7 @@ func (s *Server) executePortRestartOrReconnect(c *models.Client) {
 					c.UniFiSwitchName = info.SwitchName
 				}
 				c.UniFiIsWired = info.IsWired
-				if err := s.db.UpdateClient(c); err == nil {
+				if err := s.db.UpdateClientSwitchInfo(c.ID, c.UniFiSwitchName, c.UniFiSwitchPort, c.UniFiSwitchMAC, c.UniFiIsWired); err == nil {
 					s.reloadRadiusCache()
 				}
 			}
@@ -1181,9 +1191,19 @@ func (s *Server) handleApproveClient(w http.ResponseWriter, r *http.Request) {
 			s.publishLog(eventbus.LogLevelError, "CLIENTS", fmt.Sprintf("Fehler beim Freigeben von Client %d: %v", id, updErr))
 		} else {
 			s.reloadRadiusCache()
+			vlanDesc := "Default VLAN"
+			if c.VLANID != nil && *c.VLANID > 0 {
+				vlanDesc = fmt.Sprintf("VLAN %d", *c.VLANID)
+			}
+			ident := c.MACAddress
+			if ident == "" {
+				ident = c.Username
+			}
+			s.publishLog(eventbus.LogLevelInfo, "CLIENTS", fmt.Sprintf("Client %s freigegeben -> %s (Status: %s)", ident, vlanDesc, c.Status))
 			settings, _ := s.db.GetSettings()
 			if settings != nil && settings.AutoDisconnectOnChange {
-				go s.executePortRestartOrReconnect(c)
+				cCopy := *c
+				go s.executePortRestartOrReconnect(&cCopy)
 			}
 		}
 	}

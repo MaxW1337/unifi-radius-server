@@ -98,6 +98,38 @@ func (db *DB) UpdateClient(c *models.Client) error {
 	return err
 }
 
+// UpdateClientUniFiInfo updates only UniFi enrichment columns without overwriting
+// administrator-controlled fields such as vlan_id, status, or description.
+func (db *DB) UpdateClientUniFiInfo(c *models.Client) error {
+	_, err := db.Exec(`
+		UPDATE clients SET
+			unifi_name = ?, unifi_hostname = ?, unifi_vendor = ?, unifi_ip = ?,
+			unifi_switch_name = ?, unifi_switch_port = ?, unifi_switch_mac = ?, unifi_is_wired = ?,
+			updated_at = ?
+		WHERE id = ?
+	`,
+		c.UniFiName, c.UniFiHostname, c.UniFiVendor, c.UniFiIP,
+		c.UniFiSwitchName, c.UniFiSwitchPort, c.UniFiSwitchMAC, c.UniFiIsWired,
+		time.Now().UTC(), c.ID,
+	)
+	return err
+}
+
+// UpdateClientSwitchInfo updates only switch port attachment metadata without overwriting
+// administrator-controlled fields such as vlan_id, status, or description.
+func (db *DB) UpdateClientSwitchInfo(id int64, switchName, switchPort, switchMAC string, isWired bool) error {
+	_, err := db.Exec(`
+		UPDATE clients SET
+			unifi_switch_name = ?, unifi_switch_port = ?, unifi_switch_mac = ?, unifi_is_wired = ?,
+			updated_at = ?
+		WHERE id = ?
+	`,
+		switchName, switchPort, switchMAC, isWired,
+		time.Now().UTC(), id,
+	)
+	return err
+}
+
 // DeleteClient deletes a client by ID.
 func (db *DB) DeleteClient(id int64) error {
 	_, err := db.Exec("DELETE FROM clients WHERE id = ?", id)

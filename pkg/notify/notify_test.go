@@ -264,6 +264,62 @@ func TestDiscordPendingMessageIncludesVLANSelectMenu(t *testing.T) {
 	if len(opts) != 2 {
 		t.Errorf("Expected 2 VLAN options, got %d", len(opts))
 	}
+	for _, rawOpt := range opts {
+		opt := rawOpt.(map[string]interface{})
+		if def, exists := opt["default"]; exists && def == true {
+			t.Errorf("Select menu option %v should not set default=true so placeholder shows", opt["value"])
+		}
+	}
+}
+
+func TestDiscordApproveUpdatesOriginalMessageAndClearsComponents(t *testing.T) {
+	db, err := database.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open DB failed: %v", err)
+	}
+	defer db.Close()
+
+	_ = db.ReplaceVLANs([]models.VLAN{
+		{VLANID: 1, Name: "Default"},
+		{VLANID: 20, Name: "IoT"},
+	})
+	defVLAN := 1
+	_ = db.CreateClient(&models.Client{
+		MACAddress: "AA:BB:CC:DD:EE:05",
+		Status:     models.ClientStatusPending,
+		VLANID:     &defVLAN,
+	})
+
+	var callbackPayload map[string]interface{}
+	mockDiscord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&callbackPayload)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mockDiscord.Close()
+
+	dc, _ := NewDiscordClient("dummy_token", "chan1", db, nil)
+	dc.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			reqCopy := req.Clone(req.Context())
+			reqCopy.URL.Scheme = "http"
+			reqCopy.URL.Host = mockDiscord.Listener.Addr().String()
+			return http.DefaultTransport.RoundTrip(reqCopy)
+		}),
+	}
+
+	dc.handleInteraction([]byte(`{"id":"1","token":"tok","type":3,"channel_id":"chan1","data":{"custom_id":"selvlan|AA:BB:CC:DD:EE:05","values":["20"]}}`))
+
+	if int(callbackPayload["type"].(float64)) != 7 {
+		t.Errorf("Expected Discord callback type 7 (UPDATE_MESSAGE), got %v", callbackPayload["type"])
+	}
+	dataObj, ok := callbackPayload["data"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("Expected data object in callback payload, got %#v", callbackPayload)
+	}
+	comps, ok := dataObj["components"].([]interface{})
+	if !ok || len(comps) != 0 {
+		t.Errorf("Expected empty components slice to clear stale approve button, got %#v", dataObj["components"])
+	}
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

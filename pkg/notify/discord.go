@@ -209,9 +209,6 @@ func (dc *DiscordClient) SendEmbedMessage(ctx context.Context, ev NotificationEv
 						}
 						opt["description"] = desc
 					}
-					if v.VLANID == vlan {
-						opt["default"] = true
-					}
 					options = append(options, opt)
 				}
 				components = append(components, map[string]interface{}{
@@ -402,6 +399,7 @@ func (dc *DiscordClient) handleInteraction(data json.RawMessage) {
 	parts := strings.Split(interaction.Data.CustomID, "|")
 	action := parts[0]
 	respText := "Aktion ausgeführt."
+	updateOriginal := false
 
 	switch action {
 	case "app":
@@ -409,7 +407,9 @@ func (dc *DiscordClient) handleInteraction(data json.RawMessage) {
 		if len(parts) >= 3 && dc.db != nil {
 			mac := parts[1]
 			vlanID, _ := strconv.Atoi(parts[2])
-			respText = dc.approveClientWithVLAN(mac, vlanID)
+			var ok bool
+			respText, ok = dc.approveClientWithVLAN(mac, vlanID)
+			updateOriginal = ok
 		}
 
 	case "selvlan":
@@ -420,7 +420,9 @@ func (dc *DiscordClient) handleInteraction(data json.RawMessage) {
 			if err != nil {
 				respText = "Ungültige VLAN-Auswahl."
 			} else {
-				respText = dc.approveClientWithVLAN(mac, vlanID)
+				var ok bool
+				respText, ok = dc.approveClientWithVLAN(mac, vlanID)
+				updateOriginal = ok
 			}
 		}
 
@@ -440,6 +442,7 @@ func (dc *DiscordClient) handleInteraction(data json.RawMessage) {
 						dc.notifyClientChanged()
 						dc.triggerReconnect(normMAC, true)
 						respText = fmt.Sprintf("🚫 Client `%s` gesperrt (Disabled).", normMAC)
+						updateOriginal = true
 					}
 				}
 			}
@@ -458,18 +461,18 @@ func (dc *DiscordClient) handleInteraction(data json.RawMessage) {
 		}
 	}
 
-	// Acknowledge interaction via Discord REST
-	dc.respondInteraction(interaction.ID, interaction.Token, respText)
+	// Acknowledge interaction via Discord REST (update original message on approve/block to remove stale buttons)
+	dc.respondInteraction(interaction.ID, interaction.Token, respText, updateOriginal)
 }
 
-func (dc *DiscordClient) approveClientWithVLAN(mac string, vlanID int) string {
+func (dc *DiscordClient) approveClientWithVLAN(mac string, vlanID int) (string, bool) {
 	normMAC, err := utils.NormalizeMAC(mac)
 	if err != nil {
-		return "❌ Ungültige MAC-Adresse."
+		return "❌ Ungültige MAC-Adresse.", false
 	}
 	c, err := dc.db.GetClientByMAC(normMAC)
 	if err != nil || c == nil {
-		return fmt.Sprintf("❌ Client `%s` nicht gefunden.", normMAC)
+		return fmt.Sprintf("❌ Client `%s` nicht gefunden.", normMAC), false
 	}
 	c.Status = models.ClientStatusActive
 	if vlanID > 0 {
@@ -480,7 +483,7 @@ func (dc *DiscordClient) approveClientWithVLAN(mac string, vlanID int) string {
 	}
 	if err := dc.db.UpdateClient(c); err != nil {
 		log.Printf("[Discord Bot] UpdateClient (approve) failed for %s: %v", normMAC, err)
-		return fmt.Sprintf("❌ Fehler beim Freigeben von `%s`.", normMAC)
+		return fmt.Sprintf("❌ Fehler beim Freigeben von `%s`.", normMAC), false
 	}
 	dc.notifyClientChanged()
 	dc.triggerReconnect(normMAC, true)
@@ -491,16 +494,22 @@ func (dc *DiscordClient) approveClientWithVLAN(mac string, vlanID int) string {
 	} else if v, vErr := dc.db.GetVLAN(vlanID); vErr == nil && v != nil && v.Name != "" {
 		vlanLabel = fmt.Sprintf("VLAN %d (%s)", vlanID, v.Name)
 	}
-	return fmt.Sprintf("✅ Client `%s` erfolgreich freigegeben für **%s**!", normMAC, vlanLabel)
+	return fmt.Sprintf("✅ Client `%s` erfolgreich freigegeben für **%s**!", normMAC, vlanLabel), true
 }
 
-func (dc *DiscordClient) respondInteraction(id, token, content string) {
+func (dc *DiscordClient) respondInteraction(id, token, content string, updateOriginal bool) {
 	url := fmt.Sprintf("%s/interactions/%s/%s/callback", discordAPIURL, id, token)
+	callbackType := 4 // ChannelMessageWithSource
+	data := map[string]interface{}{
+		"content": content,
+	}
+	if updateOriginal {
+		callbackType = 7 // UPDATE_MESSAGE: clear stale select menu & approve button so VLAN cannot be overwritten
+		data["components"] = []interface{}{}
+	}
 	payload := map[string]interface{}{
-		"type": 4, // ChannelMessageWithSource
-		"data": map[string]interface{}{
-			"content": content,
-		},
+		"type": callbackType,
+		"data": data,
 	}
 	bodyBytes, _ := json.Marshal(payload)
 	req, _ := http.NewRequest(http.MethodPost, url, bytes.NewReader(bodyBytes))
