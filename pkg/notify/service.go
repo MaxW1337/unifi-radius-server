@@ -14,19 +14,25 @@ import (
 	"github.com/mwittenburg/unifi-radius-server/pkg/unifi"
 )
 
+// ClientReconnector executes a reconnect / port restart for a network client.
+type ClientReconnector interface {
+	ReconnectClient(clientMAC string) error
+}
+
 // Service is the unified notification and bot management service.
 type Service struct {
-	db          *database.DB
-	bus         *eventbus.Bus
-	syncSvc     *unifi.SyncService
-	dedup       *Deduplicator
-	tgClient    *TelegramClient
-	dcClient    *DiscordClient
-	poClient    *PushoverClient
-	haClient    *HomeAssistantClient
-	dailyWorker *DailyWorker
+	db              *database.DB
+	bus             *eventbus.Bus
+	syncSvc         *unifi.SyncService
+	dedup           *Deduplicator
+	tgClient        *TelegramClient
+	dcClient        *DiscordClient
+	poClient        *PushoverClient
+	haClient        *HomeAssistantClient
+	dailyWorker     *DailyWorker
 	queue           chan NotificationEvent
 	secMgr          SecurityManager
+	reconnector     ClientReconnector
 	onClientChanged func()
 	mu              sync.RWMutex
 	ctx             context.Context
@@ -66,6 +72,7 @@ func (s *Service) Reload() error {
 		tg, err := NewTelegramClient(settings.TelegramBotToken, settings.TelegramChatIDs, s.db, s.syncSvc)
 		if err == nil {
 			tg.SetSecurityManager(s.secMgr)
+			tg.SetClientReconnector(s.reconnector)
 			tg.SetOnClientChanged(s.onClientChanged)
 			s.tgClient = tg
 			if s.ctx != nil {
@@ -89,6 +96,7 @@ func (s *Service) Reload() error {
 	if settings.DiscordEnabled && settings.DiscordBotToken != "" && settings.DiscordChannelID != "" {
 		dc, err := NewDiscordClient(settings.DiscordBotToken, settings.DiscordChannelID, s.db, s.syncSvc)
 		if err == nil {
+			dc.SetClientReconnector(s.reconnector)
 			dc.SetOnClientChanged(s.onClientChanged)
 			s.dcClient = dc
 			if s.ctx != nil {
@@ -322,7 +330,7 @@ func (s *Service) broadcastEvent(ctx context.Context, ev NotificationEvent) {
 			}
 			clickURL := ""
 			if ev.ClientMAC != "" {
-				clickURL = fmt.Sprintf("http://localhost:9182/clients?q=%s", ev.ClientMAC)
+				clickURL = fmt.Sprintf("%s/clients?q=%s", s.baseURL(), ev.ClientMAC)
 			}
 			if err := po.SendMessage(ctx, ev.Title, ev.Message, priority, clickURL); err != nil {
 				log.Printf("[Pushover] Send error: %v", err)
@@ -369,7 +377,7 @@ func (s *Service) SendTest(ctx context.Context, provider string) error {
 		if s.poClient == nil {
 			return fmt.Errorf("pushover ist nicht aktiviert oder nicht konfiguriert")
 		}
-		return s.poClient.SendMessage(ctx, ev.Title, ev.Message, 0, "http://localhost:9182/settings")
+		return s.poClient.SendMessage(ctx, ev.Title, ev.Message, 0, fmt.Sprintf("%s/settings", s.baseURL()))
 
 	case "homeassistant":
 		if s.haClient == nil {
@@ -403,5 +411,33 @@ func (s *Service) SetOnClientChanged(fn func()) {
 	if s.dcClient != nil {
 		s.dcClient.SetOnClientChanged(fn)
 	}
+}
+
+// SetClientReconnector attaches a client reconnector for bot kick actions and auto-disconnect on change.
+func (s *Service) SetClientReconnector(r ClientReconnector) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reconnector = r
+	if s.tgClient != nil {
+		s.tgClient.SetClientReconnector(r)
+	}
+	if s.dcClient != nil {
+		s.dcClient.SetClientReconnector(r)
+	}
+}
+
+func (s *Service) baseURL() string {
+	webPort := 9182
+	if s.db != nil {
+		if settings, err := s.db.GetSettings(); err == nil && settings != nil {
+			if u := strings.TrimRight(strings.TrimSpace(settings.ExternalURL), "/"); u != "" {
+				return u
+			}
+			if settings.WebPort > 0 {
+				webPort = settings.WebPort
+			}
+		}
+	}
+	return fmt.Sprintf("http://localhost:%d", webPort)
 }
 

@@ -148,6 +148,7 @@ func (db *DB) GetSettings() (*models.Settings, error) {
 		MaxLogEntries:      maxLogs,
 		SSLEnabled:         sMap["ssl_enabled"] == "true",
 
+		ExternalURL:             sMap["external_url"],
 		NotifyEvents:            notifyEvents,
 		DailySummaryTime:        dailyTime,
 		TelegramEnabled:         sMap["telegram_enabled"] == "true",
@@ -204,6 +205,7 @@ func (db *DB) UpdateSettings(s *models.Settings) error {
 		"max_log_entries":      strconv.Itoa(s.MaxLogEntries),
 		"ssl_enabled":          strconv.FormatBool(s.SSLEnabled),
 
+		"external_url":             s.ExternalURL,
 		"notify_events":            s.NotifyEvents,
 		"daily_summary_time":       s.DailySummaryTime,
 		"telegram_enabled":         strconv.FormatBool(s.TelegramEnabled),

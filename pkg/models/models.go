@@ -181,6 +181,7 @@ type Settings struct {
 	SSLEnabled         bool             `json:"ssl_enabled"`
 
 	// Messenger, Bots & Push Notifications
+	ExternalURL             string `json:"external_url,omitempty"` // Public/LAN base URL for notification links (e.g. https://radius.lan:9182)
 	NotifyEvents            string `json:"notify_events"` // comma-separated: "pending,reject,reconnect,ca_expiry,daily"
 	DailySummaryTime        string `json:"daily_summary_time"` // "08:00"
 	TelegramEnabled         bool   `json:"telegram_enabled"`

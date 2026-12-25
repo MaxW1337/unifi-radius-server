@@ -682,6 +682,32 @@ func TestApprovePendingClientWithVLANAndCacheReload(t *testing.T) {
 	}
 }
 
+func TestSaveSettingsPersistsExternalURL(t *testing.T) {
+	srv, db := setupTestWebServer(t)
+	defer db.Close()
+
+	form := url.Values{}
+	form.Set("external_url", "https://radius.example.local:9182/")
+	form.Set("web_port", "9182")
+	form.Set("radius_auth_port", "1812")
+	form.Set("default_allow_vlan", "1")
+	req := httptest.NewRequest(http.MethodPost, "/settings/save", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rr := httptest.NewRecorder()
+	srv.handleSaveSettings(rr, req)
+
+	if rr.Code != http.StatusSeeOther {
+		t.Fatalf("Expected 303 redirect, got %d", rr.Code)
+	}
+	settings, err := db.GetSettings()
+	if err != nil {
+		t.Fatalf("GetSettings failed: %v", err)
+	}
+	if settings.ExternalURL != "https://radius.example.local:9182" {
+		t.Errorf("Expected trimmed ExternalURL https://radius.example.local:9182, got %q", settings.ExternalURL)
+	}
+}
+
 func TestBackupDownloadEndpoint(t *testing.T) {
 	// Create temporary disk DB since VACUUM INTO requires a real file (not :memory:)
 	tmpDB := filepath.Join(t.TempDir(), "radius_test_backup.db")

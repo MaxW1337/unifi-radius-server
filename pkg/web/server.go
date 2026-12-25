@@ -228,6 +228,7 @@ func NewServer(db *database.DB, bus *eventbus.Bus, syncSvc *unifi.SyncService, p
 	s.defense = security.NewDefenseManager(db, bus, s.notifySvc, s)
 	if s.notifySvc != nil {
 		s.notifySvc.SetSecurityManager(s.defense)
+		s.notifySvc.SetClientReconnector(s)
 		s.notifySvc.SetOnClientChanged(s.reloadRadiusCache)
 	}
 
@@ -372,6 +373,7 @@ func (s *Server) DefenseManager() *security.DefenseManager {
 func (s *Server) SetNotifyService(n *notify.Service) {
 	s.notifySvc = n
 	if n != nil {
+		n.SetClientReconnector(s)
 		n.SetOnClientChanged(s.reloadRadiusCache)
 	}
 	if s.defense != nil {
@@ -1859,6 +1861,7 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 
 	// Notifications
 	_ = r.ParseForm()
+	settings.ExternalURL = strings.TrimRight(strings.TrimSpace(r.FormValue("external_url")), "/")
 	notifyEventsList := r.Form["notify_events"]
 	if len(notifyEventsList) > 0 {
 		settings.NotifyEvents = strings.Join(notifyEventsList, ",")

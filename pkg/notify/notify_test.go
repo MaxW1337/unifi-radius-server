@@ -271,3 +271,162 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
+
+type mockReconnector struct {
+	ch chan string
+}
+
+func (m *mockReconnector) ReconnectClient(mac string) error {
+	m.ch <- mac
+	return nil
+}
+
+func TestBotReconnectCommandsAndAutoDisconnect(t *testing.T) {
+	db, err := database.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open DB failed: %v", err)
+	}
+	defer db.Close()
+
+	_ = db.ReplaceVLANs([]models.VLAN{
+		{VLANID: 20, Name: "IoT"},
+		{VLANID: 30, Name: "Office"},
+	})
+	settings, _ := db.GetSettings()
+	settings.AutoDisconnectOnChange = true
+	_ = db.UpdateSettings(settings)
+
+	vlan20 := 20
+	_ = db.CreateClient(&models.Client{
+		MACAddress:      "AA:BB:CC:DD:EE:10",
+		Status:          models.ClientStatusPending,
+		VLANID:          &vlan20,
+		UniFiName:       "LivingRoom-TV",
+		UniFiSwitchName: "USW-Pro-24",
+		UniFiSwitchPort: "5",
+	})
+
+	rec := &mockReconnector{ch: make(chan string, 10)}
+	var sentMessages []string
+	mockTG := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]interface{}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		if txt, ok := payload["text"].(string); ok {
+			sentMessages = append(sentMessages, txt)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mockTG.Close()
+
+	tg, err := NewTelegramClient("dummy_token", "12345", db, nil)
+	if err != nil {
+		t.Fatalf("NewTelegramClient failed: %v", err)
+	}
+	tg.SetClientReconnector(rec)
+	tg.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			reqCopy := req.Clone(req.Context())
+			reqCopy.URL.Scheme = "http"
+			reqCopy.URL.Host = mockTG.Listener.Addr().String()
+			return http.DefaultTransport.RoundTrip(reqCopy)
+		}),
+	}
+
+	waitKick := func(label string, expected string) {
+		t.Helper()
+		select {
+		case got := <-rec.ch:
+			if got != expected {
+				t.Errorf("%s: expected kick for %s, got %s", label, expected, got)
+			}
+		case <-time.After(1 * time.Second):
+			t.Errorf("%s: timed out waiting for ReconnectClient(%s)", label, expected)
+		}
+	}
+
+	// 1. Telegram approve triggers auto-reconnect
+	tg.handleCallback(context.Background(), "cb1", 0, 0, "app|AA:BB:CC:DD:EE:10|20")
+	waitKick("telegram app", "AA:BB:CC:DD:EE:10")
+
+	// 2. Telegram /clients lists active client with VLAN name and switch/port
+	sentMessages = nil
+	tg.handleCommand(context.Background(), 12345, "/clients")
+	if len(sentMessages) == 0 {
+		t.Fatal("Expected /clients to send a message")
+	}
+	msg := sentMessages[0]
+	for _, want := range []string{"AA:BB:CC:DD:EE:10", "VLAN 20 (IoT)", "LivingRoom-TV", "USW-Pro-24", "Port 5"} {
+		if !containsString(msg, want) {
+			t.Errorf("/clients message missing %q; got:\n%s", want, msg)
+		}
+	}
+
+	// 3. Telegram /kick triggers real ReconnectClient
+	tg.handleCommand(context.Background(), 12345, "/kick aa-bb-cc-dd-ee-10")
+	waitKick("telegram /kick", "AA:BB:CC:DD:EE:10")
+
+	// 4. Telegram kck button triggers real ReconnectClient
+	tg.handleCallback(context.Background(), "cb2", 0, 0, "kck|AA:BB:CC:DD:EE:10")
+	waitKick("telegram kck", "AA:BB:CC:DD:EE:10")
+
+	// 5. Telegram /vlan triggers auto-reconnect
+	tg.handleCommand(context.Background(), 12345, "/vlan AA:BB:CC:DD:EE:10 30")
+	waitKick("telegram /vlan", "AA:BB:CC:DD:EE:10")
+
+	// 6. AutoDisconnectOnChange=false suppresses auto-reconnect on /vlan
+	settings.AutoDisconnectOnChange = false
+	_ = db.UpdateSettings(settings)
+	tg.handleCommand(context.Background(), 12345, "/vlan AA:BB:CC:DD:EE:10 20")
+	select {
+	case got := <-rec.ch:
+		t.Errorf("Expected no auto-reconnect when disabled, got %s", got)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// 7. Discord kck button triggers real ReconnectClient even when AutoDisconnectOnChange=false
+	dc, _ := NewDiscordClient("dummy_token", "chan1", db, nil)
+	dc.SetClientReconnector(rec)
+	dc.handleInteraction([]byte(`{"id":"1","token":"tok","type":3,"channel_id":"chan1","data":{"custom_id":"kck|aa:bb:cc:dd:ee:10"}}`))
+	waitKick("discord kck", "AA:BB:CC:DD:EE:10")
+
+	// 8. Discord selvlan triggers auto-reconnect when AutoDisconnectOnChange=true
+	settings.AutoDisconnectOnChange = true
+	_ = db.UpdateSettings(settings)
+	dc.handleInteraction([]byte(`{"id":"2","token":"tok","type":3,"channel_id":"chan1","data":{"custom_id":"selvlan|AA:BB:CC:DD:EE:10","values":["30"]}}`))
+	waitKick("discord selvlan", "AA:BB:CC:DD:EE:10")
+}
+
+func TestServiceBaseURL(t *testing.T) {
+	db, err := database.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open DB failed: %v", err)
+	}
+	defer db.Close()
+
+	svc := NewService(db, nil, nil)
+
+	// Default fallback uses WebPort
+	settings, _ := db.GetSettings()
+	settings.WebPort = 8443
+	settings.ExternalURL = ""
+	_ = db.UpdateSettings(settings)
+	if got := svc.baseURL(); got != "http://localhost:8443" {
+		t.Errorf("Expected http://localhost:8443, got %q", got)
+	}
+
+	// Configured ExternalURL strips trailing slash
+	settings.ExternalURL = "https://radius.home.lan:9182/"
+	_ = db.UpdateSettings(settings)
+	if got := svc.baseURL(); got != "https://radius.home.lan:9182" {
+		t.Errorf("Expected https://radius.home.lan:9182, got %q", got)
+	}
+}
+
+func containsString(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}

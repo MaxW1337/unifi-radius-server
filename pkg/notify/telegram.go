@@ -40,12 +40,18 @@ type TelegramClient struct {
 	syncSvc         *unifi.SyncService
 	httpClient      *http.Client
 	secMgr          SecurityManager
+	reconnector     ClientReconnector
 	onClientChanged func()
 }
 
 // SetSecurityManager sets the intrusion defense manager for unban/ban callbacks.
 func (tg *TelegramClient) SetSecurityManager(sm SecurityManager) {
 	tg.secMgr = sm
+}
+
+// SetClientReconnector sets the client reconnector for /kick, kick buttons, and auto-disconnect on change.
+func (tg *TelegramClient) SetClientReconnector(r ClientReconnector) {
+	tg.reconnector = r
 }
 
 // SetOnClientChanged registers a callback invoked after a client record is updated in SQLite.
@@ -57,6 +63,23 @@ func (tg *TelegramClient) notifyClientChanged() {
 	if tg.onClientChanged != nil {
 		tg.onClientChanged()
 	}
+}
+
+func (tg *TelegramClient) triggerReconnect(mac string, onlyIfAutoDisconnect bool) {
+	if tg.reconnector == nil || mac == "" {
+		return
+	}
+	if onlyIfAutoDisconnect && tg.db != nil {
+		settings, err := tg.db.GetSettings()
+		if err != nil || settings == nil || !settings.AutoDisconnectOnChange {
+			return
+		}
+	}
+	go func(target string) {
+		if err := tg.reconnector.ReconnectClient(target); err != nil {
+			log.Printf("[Telegram Bot] Reconnect failed for %s: %v", target, err)
+		}
+	}(mac)
 }
 
 // NewTelegramClient creates a new interactive Telegram bot client.
@@ -464,6 +487,7 @@ func (tg *TelegramClient) handleCallback(ctx context.Context, cbID string, chatI
 						return
 					}
 					tg.notifyClientChanged()
+					tg.triggerReconnect(normMAC, true)
 
 					vlanLabel := fmt.Sprintf("VLAN %d", vlanID)
 					if vlanID <= 0 {
@@ -523,6 +547,7 @@ func (tg *TelegramClient) handleCallback(ctx context.Context, cbID string, chatI
 						return
 					}
 					tg.notifyClientChanged()
+					tg.triggerReconnect(normMAC, true)
 					tg.AnswerCallbackQuery(ctx, cbID, "Gerät gesperrt.")
 					if chatID != 0 && msgID != 0 {
 						_ = tg.EditMessageText(ctx, chatID, msgID, fmt.Sprintf("🚫 <b>Gerät gesperrt!</b>\n• MAC: <code>%s</code>\n• Status: <b>Deaktiviert</b>", html.EscapeString(normMAC)), nil)
@@ -536,10 +561,20 @@ func (tg *TelegramClient) handleCallback(ctx context.Context, cbID string, chatI
 	case "kck":
 		// kck|<mac>
 		if len(parts) >= 2 {
-			mac := parts[1]
-			tg.AnswerCallbackQuery(ctx, cbID, "Reconnect getriggert...")
+			rawTarget := parts[1]
+			if tg.reconnector == nil {
+				tg.AnswerCallbackQuery(ctx, cbID, "Reconnect-Dienst nicht verfügbar.")
+				return
+			}
+			normMAC, err := utils.NormalizeMAC(rawTarget)
+			if err != nil {
+				tg.AnswerCallbackQuery(ctx, cbID, "Ungültige MAC-Adresse für Reconnect.")
+				return
+			}
+			tg.triggerReconnect(normMAC, false)
+			tg.AnswerCallbackQuery(ctx, cbID, "Reconnect / Port-Neustart getriggert...")
 			if chatID != 0 && msgID != 0 {
-				_ = tg.EditMessageText(ctx, chatID, msgID, fmt.Sprintf("⚡ <b>Reconnect getriggert für</b> <code>%s</code>.", html.EscapeString(mac)), nil)
+				_ = tg.EditMessageText(ctx, chatID, msgID, fmt.Sprintf("⚡ <b>Reconnect / Port-Neustart getriggert für</b> <code>%s</code>.", html.EscapeString(normMAC)), nil)
 			}
 			return
 		}
@@ -673,6 +708,72 @@ func (tg *TelegramClient) handleCommand(ctx context.Context, chatID int64, cmdTe
 			_ = tg.SendMessage(ctx, chatID, msg, buttons)
 		}
 
+	case "/clients":
+		clients, total, err := tg.db.ListClients("", models.ClientStatusActive, 30, 0)
+		if err != nil {
+			_ = tg.SendMessage(ctx, chatID, "Fehler beim Laden der aktiven Clients.", nil)
+			return
+		}
+		if len(clients) == 0 {
+			_ = tg.SendMessage(ctx, chatID, "Keine aktiven Clients registriert.", nil)
+			return
+		}
+		var sb strings.Builder
+		sb.WriteString(fmt.Sprintf("<b>📋 Aktive Clients (%d):</b>\n\n", total))
+		for _, c := range clients {
+			ident := c.MACAddress
+			if ident == "" {
+				ident = c.Username
+			}
+			label := c.UniFiName
+			if label == "" {
+				label = c.Description
+			}
+			if label == "" {
+				label = c.UniFiVendor
+			}
+			vlanStr := "Default"
+			if c.VLANID != nil && *c.VLANID > 0 {
+				vlanStr = fmt.Sprintf("VLAN %d", *c.VLANID)
+				if c.VLANName != "" {
+					vlanStr = fmt.Sprintf("VLAN %d (%s)", *c.VLANID, c.VLANName)
+				}
+			}
+			line := fmt.Sprintf("• <code>%s</code> — <b>%s</b>", html.EscapeString(ident), html.EscapeString(vlanStr))
+			if label != "" {
+				line += fmt.Sprintf(" • %s", html.EscapeString(label))
+			}
+			if c.UniFiSwitchName != "" {
+				line += fmt.Sprintf(" [%s", html.EscapeString(c.UniFiSwitchName))
+				if c.UniFiSwitchPort != "" {
+					line += fmt.Sprintf(" Port %s", html.EscapeString(c.UniFiSwitchPort))
+				}
+				line += "]"
+			}
+			sb.WriteString(line + "\n")
+		}
+		if total > len(clients) {
+			sb.WriteString(fmt.Sprintf("\n<i>… und %d weitere in der Web-UI.</i>", total-len(clients)))
+		}
+		_ = tg.SendMessage(ctx, chatID, sb.String(), nil)
+
+	case "/kick":
+		if len(parts) < 2 {
+			_ = tg.SendMessage(ctx, chatID, "Syntax: <code>/kick &lt;MAC&gt;</code>", nil)
+			return
+		}
+		normMAC, err := utils.NormalizeMAC(parts[1])
+		if err != nil {
+			_ = tg.SendMessage(ctx, chatID, "Ungültige MAC-Adresse.", nil)
+			return
+		}
+		if tg.reconnector == nil {
+			_ = tg.SendMessage(ctx, chatID, "Reconnect-Dienst ist aktuell nicht verfügbar.", nil)
+			return
+		}
+		tg.triggerReconnect(normMAC, false)
+		_ = tg.SendMessage(ctx, chatID, fmt.Sprintf("⚡ Reconnect / Port-Neustart für <code>%s</code> getriggert.", html.EscapeString(normMAC)), nil)
+
 	case "/vlan":
 		if len(parts) < 3 {
 			_ = tg.SendMessage(ctx, chatID, "Syntax: <code>/vlan &lt;MAC&gt; &lt;VLAN_ID&gt;</code>", nil)
@@ -702,6 +803,7 @@ func (tg *TelegramClient) handleCommand(ctx context.Context, chatID int64, cmdTe
 			return
 		}
 		tg.notifyClientChanged()
+		tg.triggerReconnect(normMAC, true)
 		_ = tg.SendMessage(ctx, chatID, fmt.Sprintf("✓ Client <code>%s</code> erfolgreich zu <b>VLAN %d</b> zugewiesen.", normMAC, vlanID), nil)
 
 	case "/block":
@@ -726,6 +828,7 @@ func (tg *TelegramClient) handleCommand(ctx context.Context, chatID int64, cmdTe
 			return
 		}
 		tg.notifyClientChanged()
+		tg.triggerReconnect(normMAC, true)
 		_ = tg.SendMessage(ctx, chatID, fmt.Sprintf("🚫 Client <code>%s</code> gesperrt (Status: Disabled).", normMAC), nil)
 
 	default:

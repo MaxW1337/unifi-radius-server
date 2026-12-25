@@ -36,7 +36,13 @@ type DiscordClient struct {
 	wsConn          *websocket.Conn
 	wsMu            sync.Mutex
 	stopChan        chan struct{}
+	reconnector     ClientReconnector
 	onClientChanged func()
+}
+
+// SetClientReconnector sets the client reconnector for kick buttons and auto-disconnect on change.
+func (dc *DiscordClient) SetClientReconnector(r ClientReconnector) {
+	dc.reconnector = r
 }
 
 // SetOnClientChanged registers a callback invoked after a client record is updated in SQLite.
@@ -48,6 +54,23 @@ func (dc *DiscordClient) notifyClientChanged() {
 	if dc.onClientChanged != nil {
 		dc.onClientChanged()
 	}
+}
+
+func (dc *DiscordClient) triggerReconnect(mac string, onlyIfAutoDisconnect bool) {
+	if dc.reconnector == nil || mac == "" {
+		return
+	}
+	if onlyIfAutoDisconnect && dc.db != nil {
+		settings, err := dc.db.GetSettings()
+		if err != nil || settings == nil || !settings.AutoDisconnectOnChange {
+			return
+		}
+	}
+	go func(target string) {
+		if err := dc.reconnector.ReconnectClient(target); err != nil {
+			log.Printf("[Discord Bot] Reconnect failed for %s: %v", target, err)
+		}
+	}(mac)
 }
 
 // NewDiscordClient initializes the Discord Bot client.
@@ -415,6 +438,7 @@ func (dc *DiscordClient) handleInteraction(data json.RawMessage) {
 						respText = fmt.Sprintf("❌ Fehler beim Sperren von `%s`.", normMAC)
 					} else {
 						dc.notifyClientChanged()
+						dc.triggerReconnect(normMAC, true)
 						respText = fmt.Sprintf("🚫 Client `%s` gesperrt (Disabled).", normMAC)
 					}
 				}
@@ -423,7 +447,14 @@ func (dc *DiscordClient) handleInteraction(data json.RawMessage) {
 
 	case "kck":
 		if len(parts) >= 2 {
-			respText = fmt.Sprintf("⚡ Reconnect getriggert für `%s`.", parts[1])
+			if dc.reconnector == nil {
+				respText = "❌ Reconnect-Dienst ist aktuell nicht verfügbar."
+			} else if normMAC, err := utils.NormalizeMAC(parts[1]); err != nil {
+				respText = "❌ Ungültige MAC-Adresse für Reconnect."
+			} else {
+				dc.triggerReconnect(normMAC, false)
+				respText = fmt.Sprintf("⚡ Reconnect / Port-Neustart getriggert für `%s`.", normMAC)
+			}
 		}
 	}
 
@@ -452,6 +483,7 @@ func (dc *DiscordClient) approveClientWithVLAN(mac string, vlanID int) string {
 		return fmt.Sprintf("❌ Fehler beim Freigeben von `%s`.", normMAC)
 	}
 	dc.notifyClientChanged()
+	dc.triggerReconnect(normMAC, true)
 
 	vlanLabel := fmt.Sprintf("VLAN %d", vlanID)
 	if vlanID <= 0 {

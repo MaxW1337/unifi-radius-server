@@ -426,9 +426,16 @@
               <span>{{tr .Lang "settings.event_daily"}}</span>
             </label>
           </div>
-          <div style="margin-top: 14px; display: flex; align-items: center; gap: 12px;">
-            <label class="form-label" style="margin-bottom: 0; font-size: 13px;">{{tr .Lang "settings.label_daily_time"}}:</label>
-            <input type="time" name="daily_summary_time" value="{{if .Settings.DailySummaryTime}}{{.Settings.DailySummaryTime}}{{else}}08:00{{end}}" class="form-control" style="width: 110px; padding: 4px 8px; font-size: 13px;">
+          <div style="margin-top: 14px; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 20px;">
+            <div style="display: flex; align-items: center; gap: 12px;">
+              <label class="form-label" style="margin-bottom: 0; font-size: 13px;">{{tr .Lang "settings.label_daily_time"}}:</label>
+              <input type="time" name="daily_summary_time" value="{{if .Settings.DailySummaryTime}}{{.Settings.DailySummaryTime}}{{else}}08:00{{end}}" class="form-control" style="width: 110px; padding: 4px 8px; font-size: 13px;">
+            </div>
+            <div style="flex: 1; min-width: 260px;">
+              <label class="form-label" style="margin-bottom: 4px; font-size: 12px;">{{tr .Lang "settings.label_external_url"}}</label>
+              <input type="url" name="external_url" value="{{.Settings.ExternalURL}}" placeholder="{{tr .Lang "settings.external_url_ph"}}" class="form-control" style="font-size: 12px; padding: 5px 10px;">
+              <div class="form-text" style="font-size: 11px; color: var(--text-dim); margin-top: 2px;">{{tr .Lang "settings.external_url_hint"}}</div>
+            </div>
           </div>
         </div>
 
