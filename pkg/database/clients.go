@@ -255,11 +255,17 @@ func (db *DB) UpsertPendingMABClient(mac string, defaultVLAN int, unifiName, uni
 		return existing, nil
 	}
 
+	var vlanPtr *int
+	if defaultVLAN > 0 {
+		v := defaultVLAN
+		vlanPtr = &v
+	}
+
 	now := time.Now().UTC()
 	c := &models.Client{
 		MACAddress:  normalized,
 		AuthType:    models.AuthTypeMAB,
-		VLANID:      &defaultVLAN,
+		VLANID:      vlanPtr,
 		Status:      models.ClientStatusPending,
 		Description: "Auto-discovered MAB device",
 		UniFiName:   unifiName,

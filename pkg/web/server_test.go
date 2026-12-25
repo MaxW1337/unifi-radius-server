@@ -1,11 +1,15 @@
 package web
 
 import (
+	"context"
+	"crypto/rand"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +18,7 @@ import (
 	"github.com/mwittenburg/unifi-radius-server/pkg/database"
 	"github.com/mwittenburg/unifi-radius-server/pkg/eventbus"
 	"github.com/mwittenburg/unifi-radius-server/pkg/models"
+	"github.com/mwittenburg/unifi-radius-server/pkg/radius"
 	"github.com/mwittenburg/unifi-radius-server/pkg/unifi"
 	"software.sslmate.com/src/go-pkcs12"
 )
@@ -534,6 +539,146 @@ func TestStandardUserCreateUpdateAndAuth(t *testing.T) {
 	body := rrFilter.Body.String()
 	if !strings.Contains(body, "johndoe") {
 		t.Errorf("Expected user johndoe in filtered results")
+	}
+}
+
+func TestApprovePendingClientWithVLANAndCacheReload(t *testing.T) {
+	srv, db := setupTestWebServer(t)
+	defer db.Close()
+
+	_ = db.ReplaceVLANs([]models.VLAN{
+		{VLANID: 1, Name: "Default"},
+		{VLANID: 40, Name: "IoT Devices"},
+		{VLANID: 50, Name: "Corp"},
+	})
+
+	defVLAN := 1
+	pending := &models.Client{
+		MACAddress: "12:34:56:78:9A:BC",
+		AuthType:   models.AuthTypeMAB,
+		VLANID:     &defVLAN,
+		Status:     models.ClientStatusPending,
+	}
+	if err := db.CreateClient(pending); err != nil {
+		t.Fatalf("CreateClient failed: %v", err)
+	}
+
+	// Start an attached RADIUS server to verify live cache reload on approve & update
+	settings, _ := db.GetSettings()
+	settings.GlobalSharedSecret = "web_cache_secret"
+	settings.UnknownMABPolicy = models.PolicyRejectAndLog
+	_ = db.UpdateSettings(settings)
+
+	radSrv := radius.NewServer(db, srv.bus, 18135)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := radSrv.Start(ctx); err != nil {
+		t.Fatalf("radSrv.Start failed: %v", err)
+	}
+	defer radSrv.Stop()
+	time.Sleep(50 * time.Millisecond)
+	srv.SetRadiusServer(radSrv)
+
+	sendRadius := func(id byte) *radius.Packet {
+		addr, _ := net.ResolveUDPAddr("udp", "127.0.0.1:18135")
+		conn, err := net.DialUDP("udp", nil, addr)
+		if err != nil {
+			t.Fatalf("DialUDP failed: %v", err)
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(2 * time.Second))
+		req := &radius.Packet{Code: radius.CodeAccessRequest, Identifier: id}
+		_, _ = rand.Read(req.Authenticator[:])
+		req.AddString(radius.AttrCallingStationID, "12:34:56:78:9A:BC")
+		raw, _ := req.Encode([]byte("web_cache_secret"))
+		if _, err := conn.Write(raw); err != nil {
+			t.Fatalf("Write failed: %v", err)
+		}
+		buf := make([]byte, 1024)
+		n, err := conn.Read(buf)
+		if err != nil {
+			t.Fatalf("Read failed: %v", err)
+		}
+		resp, err := radius.ParsePacket(buf[:n])
+		if err != nil {
+			t.Fatalf("ParsePacket failed: %v", err)
+		}
+		return resp
+	}
+
+	// Before approval: pending client must be REJECTED
+	if resp := sendRadius(1); resp.Code != radius.CodeAccessReject {
+		t.Fatalf("Expected REJECT while pending, got code %d", resp.Code)
+	}
+
+	// 1. Verify /clients renders inline VLAN dropdown on pending row
+	reqPage := httptest.NewRequest(http.MethodGet, "/clients?status=pending", nil)
+	rrPage := httptest.NewRecorder()
+	srv.handleClients(rrPage, reqPage)
+	pageBody := rrPage.Body.String()
+	if !strings.Contains(pageBody, `action="/clients/approve"`) || !strings.Contains(pageBody, `name="vlan_id"`) {
+		t.Fatalf("Expected pending row approval form with vlan_id select menu")
+	}
+	if !strings.Contains(pageBody, "VLAN 40 - IoT Devices") {
+		t.Errorf("Expected synced VLAN 40 option in approval dropdown")
+	}
+
+	// 2. Approve pending client directly into VLAN 40
+	form := url.Values{}
+	form.Set("id", strconv.FormatInt(pending.ID, 10))
+	form.Set("vlan_id", "40")
+	reqApprove := httptest.NewRequest(http.MethodPost, "/clients/approve", strings.NewReader(form.Encode()))
+	reqApprove.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rrApprove := httptest.NewRecorder()
+	srv.handleApproveClient(rrApprove, reqApprove)
+
+	if rrApprove.Code != http.StatusSeeOther {
+		t.Fatalf("Expected redirect 303, got %d", rrApprove.Code)
+	}
+
+	// 3. Verify persisted in SQLite
+	updated, err := db.GetClientByID(pending.ID)
+	if err != nil {
+		t.Fatalf("GetClientByID failed: %v", err)
+	}
+	if updated.Status != models.ClientStatusActive {
+		t.Errorf("Expected status active, got %s", updated.Status)
+	}
+	if updated.VLANID == nil || *updated.VLANID != 40 {
+		t.Errorf("Expected VLAN 40 persisted, got %v", updated.VLANID)
+	}
+
+	// 4. Verify live RADIUS server immediately ACCEPTS with VLAN 40 (cache reloaded!)
+	respAfterApprove := sendRadius(2)
+	if respAfterApprove.Code != radius.CodeAccessAccept {
+		t.Fatalf("Expected ACCEPT immediately after approve, got code %d", respAfterApprove.Code)
+	}
+	if got := respAfterApprove.GetString(radius.AttrTunnelPrivateGroupID); got != "40" {
+		t.Errorf("Expected VLAN 40 from RADIUS after approve, got %q", got)
+	}
+
+	// 5. Update VLAN to 50 and verify both DB and live RADIUS server reflect VLAN 50 immediately
+	formUpdate := url.Values{}
+	formUpdate.Set("id", strconv.FormatInt(pending.ID, 10))
+	formUpdate.Set("entry_type", "mab")
+	formUpdate.Set("mac_address", "12:34:56:78:9A:BC")
+	formUpdate.Set("vlan_id", "50")
+	formUpdate.Set("status", "active")
+	reqUpdate := httptest.NewRequest(http.MethodPost, "/clients/update", strings.NewReader(formUpdate.Encode()))
+	reqUpdate.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rrUpdate := httptest.NewRecorder()
+	srv.handleUpdateClient(rrUpdate, reqUpdate)
+
+	updated2, _ := db.GetClientByID(pending.ID)
+	if updated2.VLANID == nil || *updated2.VLANID != 50 {
+		t.Errorf("Expected VLAN 50 persisted after update, got %v", updated2.VLANID)
+	}
+	respAfterUpdate := sendRadius(3)
+	if respAfterUpdate.Code != radius.CodeAccessAccept {
+		t.Fatalf("Expected ACCEPT after VLAN update, got code %d", respAfterUpdate.Code)
+	}
+	if got := respAfterUpdate.GetString(radius.AttrTunnelPrivateGroupID); got != "50" {
+		t.Errorf("Expected VLAN 50 from RADIUS after update, got %q", got)
 	}
 }
 

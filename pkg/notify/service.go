@@ -25,12 +25,13 @@ type Service struct {
 	poClient    *PushoverClient
 	haClient    *HomeAssistantClient
 	dailyWorker *DailyWorker
-	queue       chan NotificationEvent
-	secMgr      SecurityManager
-	mu          sync.RWMutex
-	ctx         context.Context
-	tgCancel    context.CancelFunc
-	dcCancel    context.CancelFunc
+	queue           chan NotificationEvent
+	secMgr          SecurityManager
+	onClientChanged func()
+	mu              sync.RWMutex
+	ctx             context.Context
+	tgCancel        context.CancelFunc
+	dcCancel        context.CancelFunc
 }
 
 // NewService creates a new notification service.
@@ -65,6 +66,7 @@ func (s *Service) Reload() error {
 		tg, err := NewTelegramClient(settings.TelegramBotToken, settings.TelegramChatIDs, s.db, s.syncSvc)
 		if err == nil {
 			tg.SetSecurityManager(s.secMgr)
+			tg.SetOnClientChanged(s.onClientChanged)
 			s.tgClient = tg
 			if s.ctx != nil {
 				tgCtx, tgCancel := context.WithCancel(s.ctx)
@@ -87,6 +89,7 @@ func (s *Service) Reload() error {
 	if settings.DiscordEnabled && settings.DiscordBotToken != "" && settings.DiscordChannelID != "" {
 		dc, err := NewDiscordClient(settings.DiscordBotToken, settings.DiscordChannelID, s.db, s.syncSvc)
 		if err == nil {
+			dc.SetOnClientChanged(s.onClientChanged)
 			s.dcClient = dc
 			if s.ctx != nil {
 				dcCtx, dcCancel := context.WithCancel(s.ctx)
@@ -208,13 +211,25 @@ func (s *Service) handleAuthEvent(ctx context.Context, a models.AuthLog) {
 		if strings.Contains(allowedEvents, EventPendingDevice) {
 			key := fmt.Sprintf("pending:%s", a.ClientMAC)
 			if s.dedup.ShouldSend(key) {
+				vlanID := a.VLANID
+				if vlanID == nil && settings.DefaultAllowVLAN > 0 {
+					defVLAN := settings.DefaultAllowVLAN
+					vlanID = &defVLAN
+				}
+				vlanName := ""
+				if vlanID != nil && *vlanID > 0 {
+					if v, err := s.db.GetVLAN(*vlanID); err == nil && v != nil {
+						vlanName = v.Name
+					}
+				}
 				ev := NotificationEvent{
 					Type:           EventPendingDevice,
 					Title:          "Neues Gerät erkannt (Pending Approval)",
 					Message:        fmt.Sprintf("Gerät %s%s fordert Zugriff an.", a.ClientMAC, locStr),
 					ClientMAC:      a.ClientMAC,
 					Username:       a.Username,
-					VLANID:         a.VLANID,
+					VLANID:         vlanID,
+					VLANName:       vlanName,
 					EnrichedVendor: a.EnrichedVendor,
 					EnrichedName:   a.EnrichedName,
 					SwitchName:     switchName,
@@ -374,6 +389,19 @@ func (s *Service) SetSecurityManager(sm SecurityManager) {
 	s.secMgr = sm
 	if s.tgClient != nil {
 		s.tgClient.SetSecurityManager(sm)
+	}
+}
+
+// SetOnClientChanged registers a callback invoked whenever a bot modifies a client (e.g. approve, VLAN change, block).
+func (s *Service) SetOnClientChanged(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onClientChanged = fn
+	if s.tgClient != nil {
+		s.tgClient.SetOnClientChanged(fn)
+	}
+	if s.dcClient != nil {
+		s.dcClient.SetOnClientChanged(fn)
 	}
 }
 

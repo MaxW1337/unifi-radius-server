@@ -78,6 +78,9 @@ func NewServer(db *database.DB, bus *eventbus.Bus, port int) *Server {
 
 	cache := NewFastCache(db)
 	bw := NewBatchWriter(db)
+	bw.SetOnPendingSaved(func(c *models.Client) {
+		cache.OptimisticInsertMAC(c)
+	})
 
 	return &Server{
 		db:          db,

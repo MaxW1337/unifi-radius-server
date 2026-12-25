@@ -173,13 +173,18 @@ func (c *FastCache) GetSettings() *models.Settings {
 	return &sCopy
 }
 
-// OptimisticInsertMAC temporarily caches an auto-discovered MAC in memory immediately.
+// OptimisticInsertMAC caches an auto-discovered or freshly persisted MAC entry in memory immediately.
 func (c *FastCache) OptimisticInsertMAC(client *models.Client) {
 	if client == nil || client.MACAddress == "" {
 		return
 	}
+	clientCopy := *client
+	if client.VLANID != nil {
+		v := *client.VLANID
+		clientCopy.VLANID = &v
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.clientsByMAC[client.MACAddress] = client
+	c.clientsByMAC[clientCopy.MACAddress] = &clientCopy
 }
 

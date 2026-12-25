@@ -17,12 +17,13 @@ import (
 type SyncService struct {
 	db          *database.DB
 	bus         *eventbus.Bus
-	triggerChan chan struct{}
-	syncMu      sync.Mutex // Ensures single-execution and allows SyncNow() callers to wait until complete
-	mu          sync.Mutex // Protects status fields and bus
-	isSyncing   bool
-	lastSync    time.Time
-	lastErr     error
+	triggerChan    chan struct{}
+	syncMu         sync.Mutex // Ensures single-execution and allows SyncNow() callers to wait until complete
+	mu             sync.Mutex // Protects status fields and bus
+	isSyncing      bool
+	lastSync       time.Time
+	lastErr        error
+	onSyncComplete func()
 }
 
 // NewSyncService creates a new synchronizer instance.
@@ -43,6 +44,13 @@ func (s *SyncService) SetBus(b *eventbus.Bus) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.bus = b
+}
+
+// SetOnSyncComplete registers a callback invoked after a UniFi sync completes.
+func (s *SyncService) SetOnSyncComplete(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onSyncComplete = fn
 }
 
 func (s *SyncService) publishLog(level eventbus.LogLevel, msg string) {
@@ -212,6 +220,12 @@ func (s *SyncService) executeSync() error {
 
 	s.publishLog(eventbus.LogLevelInfo, "UniFi Synchronisation erfolgreich abgeschlossen.")
 	s.setErr(nil)
+	s.mu.Lock()
+	cb := s.onSyncComplete
+	s.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
 	return nil
 }
 

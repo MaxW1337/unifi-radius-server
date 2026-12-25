@@ -97,7 +97,7 @@
             </td>
             <td>
               {{if .VLANID}}
-                <span class="badge vlan">VLAN {{.VLANID}}</span>
+                <span class="badge vlan">VLAN {{derefInt .VLANID}}</span>
                 {{if .VLANName}}<span style="font-weight: 500; font-size: 12px; margin-left: 6px; color: var(--text-main);">{{.VLANName}}</span>{{end}}
               {{else}}
                 <span class="badge dim" title="Default VLAN">Default (VLAN {{$.DefaultVLAN}}{{if $.DefaultVLANName}} - {{$.DefaultVLANName}}{{end}})</span>
@@ -137,7 +137,7 @@
               {{end}}
             </td>
             <td style="text-align: right;">
-              <div style="display: inline-flex; gap: 6px; align-items: center;">
+              <div style="display: inline-flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: flex-end;">
                 {{if $ban}}
                   <form method="POST" action="/api/security/unban" style="display:inline;">
                     <input type="hidden" name="target" value="{{$ban.Target}}">
@@ -164,12 +164,19 @@
                   {{end}}
                 {{end}}
                 {{if eq .Status "pending"}}
-                  <form method="POST" action="/clients/approve" style="display:inline;">
+                  {{$clientVLAN := derefInt .VLANID}}
+                  <form method="POST" action="/clients/approve" style="display:inline-flex; gap: 4px; align-items: center;">
                     <input type="hidden" name="id" value="{{.ID}}">
+                    <select name="vlan_id" class="form-control" style="width: auto; max-width: 175px; padding: 3px 6px; font-size: 11px; height: 28px;" title="{{tr $.Lang "clients.label_vlan"}}">
+                      <option value="" {{if eq $clientVLAN 0}}selected{{end}}>Default (VLAN {{$.DefaultVLAN}}{{if $.DefaultVLANName}} - {{$.DefaultVLANName}}{{end}})</option>
+                      {{range $.VLANs}}
+                        <option value="{{.VLANID}}" {{if eq $clientVLAN .VLANID}}selected{{end}}>VLAN {{.VLANID}}{{if .Name}} - {{.Name}}{{end}}</option>
+                      {{end}}
+                    </select>
                     <button type="submit" class="btn btn-primary btn-sm" title="{{tr $.Lang "common.approve"}}">{{tr $.Lang "common.approve"}}</button>
                   </form>
                 {{end}}
-                <button class="btn btn-secondary btn-sm" onclick="openEditModal({{.ID}}, '{{.MACAddress}}', '{{.Username}}', '{{.AuthType}}', '{{if .VLANID}}{{.VLANID}}{{end}}', '{{.Status}}', '{{.Description}}', {{.UniFiIsWired}}, '{{.UniFiSwitchName}}', '{{.UniFiSwitchPort}}')">{{tr $.Lang "common.edit"}}</button>
+                <button class="btn btn-secondary btn-sm" onclick="openEditModal({{.ID}}, '{{.MACAddress}}', '{{.Username}}', '{{.AuthType}}', '{{if .VLANID}}{{derefInt .VLANID}}{{end}}', '{{.Status}}', '{{.Description}}', {{.UniFiIsWired}}, '{{.UniFiSwitchName}}', '{{.UniFiSwitchPort}}')">{{tr $.Lang "common.edit"}}</button>
                 <form method="POST" action="/clients/delete" style="display:inline;" onsubmit="return confirm('{{tr $.Lang "clients.confirm_delete"}}');">
                   <input type="hidden" name="id" value="{{.ID}}">
                   <button type="submit" class="btn btn-danger btn-sm">{{tr $.Lang "common.delete"}}</button>

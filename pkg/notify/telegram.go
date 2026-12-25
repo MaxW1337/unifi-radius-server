@@ -34,17 +34,29 @@ type SecurityManager interface {
 
 // TelegramClient implements a 2-way interactive Telegram Bot with long-polling and inline buttons.
 type TelegramClient struct {
-	token          string
-	allowedChatIDs map[int64]bool
-	db             *database.DB
-	syncSvc        *unifi.SyncService
-	httpClient     *http.Client
-	secMgr         SecurityManager
+	token           string
+	allowedChatIDs  map[int64]bool
+	db              *database.DB
+	syncSvc         *unifi.SyncService
+	httpClient      *http.Client
+	secMgr          SecurityManager
+	onClientChanged func()
 }
 
 // SetSecurityManager sets the intrusion defense manager for unban/ban callbacks.
 func (tg *TelegramClient) SetSecurityManager(sm SecurityManager) {
 	tg.secMgr = sm
+}
+
+// SetOnClientChanged registers a callback invoked after a client record is updated in SQLite.
+func (tg *TelegramClient) SetOnClientChanged(fn func()) {
+	tg.onClientChanged = fn
+}
+
+func (tg *TelegramClient) notifyClientChanged() {
+	if tg.onClientChanged != nil {
+		tg.onClientChanged()
+	}
 }
 
 // NewTelegramClient creates a new interactive Telegram bot client.
@@ -441,18 +453,34 @@ func (tg *TelegramClient) handleCallback(ctx context.Context, cbID string, chatI
 				c, err := tg.db.GetClientByMAC(normMAC)
 				if err == nil && c != nil {
 					c.Status = models.ClientStatusActive
-					c.VLANID = &vlanID
-					_ = tg.db.UpdateClient(c)
+					if vlanID > 0 {
+						c.VLANID = &vlanID
+					} else {
+						c.VLANID = nil
+					}
+					if err := tg.db.UpdateClient(c); err != nil {
+						log.Printf("[Telegram Bot] UpdateClient failed for %s: %v", normMAC, err)
+						tg.AnswerCallbackQuery(ctx, cbID, "Fehler beim Speichern in der Datenbank.")
+						return
+					}
+					tg.notifyClientChanged()
 
-					tg.AnswerCallbackQuery(ctx, cbID, fmt.Sprintf("Client %s freigegeben (VLAN %d)", normMAC, vlanID))
+					vlanLabel := fmt.Sprintf("VLAN %d", vlanID)
+					if vlanID <= 0 {
+						vlanLabel = "Default VLAN"
+					} else if v, vErr := tg.db.GetVLAN(vlanID); vErr == nil && v != nil && v.Name != "" {
+						vlanLabel = fmt.Sprintf("VLAN %d (%s)", vlanID, v.Name)
+					}
+
+					tg.AnswerCallbackQuery(ctx, cbID, fmt.Sprintf("Client %s freigegeben (%s)", normMAC, vlanLabel))
 					if chatID != 0 && msgID != 0 {
-						_ = tg.EditMessageText(ctx, chatID, msgID, fmt.Sprintf("✅ <b>Gerät erfolgreich freigegeben!</b>\n• MAC: <code>%s</code>\n• VLAN: <b>%d</b>\n• Status: <b>Aktiv</b>", normMAC, vlanID), nil)
+						_ = tg.EditMessageText(ctx, chatID, msgID, fmt.Sprintf("✅ <b>Gerät erfolgreich freigegeben!</b>\n• MAC: <code>%s</code>\n• VLAN: <b>%s</b>\n• Status: <b>Aktiv</b>", html.EscapeString(normMAC), html.EscapeString(vlanLabel)), nil)
 					}
 					return
 				}
 			}
 		}
-		tg.AnswerCallbackQuery(ctx, cbID, "Fehler beim Freigeben.")
+		tg.AnswerCallbackQuery(ctx, cbID, "Fehler beim Freigeben (Client nicht gefunden).")
 
 	case "selvlan":
 		// selvlan|<mac>
@@ -489,10 +517,15 @@ func (tg *TelegramClient) handleCallback(ctx context.Context, cbID string, chatI
 				c, err := tg.db.GetClientByMAC(normMAC)
 				if err == nil && c != nil {
 					c.Status = models.ClientStatusDisabled
-					_ = tg.db.UpdateClient(c)
+					if err := tg.db.UpdateClient(c); err != nil {
+						log.Printf("[Telegram Bot] UpdateClient (block) failed for %s: %v", normMAC, err)
+						tg.AnswerCallbackQuery(ctx, cbID, "Fehler beim Speichern in der Datenbank.")
+						return
+					}
+					tg.notifyClientChanged()
 					tg.AnswerCallbackQuery(ctx, cbID, "Gerät gesperrt.")
 					if chatID != 0 && msgID != 0 {
-						_ = tg.EditMessageText(ctx, chatID, msgID, fmt.Sprintf("🚫 <b>Gerät gesperrt!</b>\n• MAC: <code>%s</code>\n• Status: <b>Deaktiviert</b>", normMAC), nil)
+						_ = tg.EditMessageText(ctx, chatID, msgID, fmt.Sprintf("🚫 <b>Gerät gesperrt!</b>\n• MAC: <code>%s</code>\n• Status: <b>Deaktiviert</b>", html.EscapeString(normMAC)), nil)
 					}
 					return
 				}
@@ -542,6 +575,29 @@ func (tg *TelegramClient) handleCallback(ctx context.Context, cbID string, chatI
 		tg.AnswerCallbackQuery(ctx, cbID, "Fehler beim Sperren.")
 
 	case "cancel":
+		if len(parts) >= 2 && tg.db != nil && chatID != 0 && msgID != 0 {
+			mac := parts[1]
+			vlan := 1
+			if settings, sErr := tg.db.GetSettings(); sErr == nil && settings != nil && settings.DefaultAllowVLAN > 0 {
+				vlan = settings.DefaultAllowVLAN
+			}
+			if normMAC, err := utils.NormalizeMAC(mac); err == nil {
+				if c, err := tg.db.GetClientByMAC(normMAC); err == nil && c != nil && c.VLANID != nil && *c.VLANID > 0 {
+					vlan = *c.VLANID
+				}
+			}
+			buttons := [][]InlineKeyboardButton{
+				{
+					{Text: fmt.Sprintf("✅ Freigeben (VLAN %d)", vlan), CallbackData: fmt.Sprintf("app|%s|%d", mac, vlan)},
+					{Text: "🏷️ VLAN wählen", CallbackData: fmt.Sprintf("selvlan|%s", mac)},
+				},
+				{
+					{Text: "🚫 Sperren", CallbackData: fmt.Sprintf("blk|%s", mac)},
+					{Text: "⚡ Reconnect (Kick)", CallbackData: fmt.Sprintf("kck|%s", mac)},
+				},
+			}
+			_ = tg.EditMessageText(ctx, chatID, msgID, fmt.Sprintf("⚠️ <b>Ausstehendes Gerät:</b>\n• MAC: <code>%s</code>\n• VLAN: %d", html.EscapeString(mac), vlan), buttons)
+		}
 		tg.AnswerCallbackQuery(ctx, cbID, "Abgebrochen.")
 	}
 }
@@ -607,11 +663,11 @@ func (tg *TelegramClient) handleCommand(ctx context.Context, chatID int64, cmdTe
 
 			buttons := [][]InlineKeyboardButton{
 				{
-					{Text: fmt.Sprintf("✅ Freigeben (VLAN %d)", vlan), CallbackData: fmt.Sprintf("app:%s:%d", c.MACAddress, vlan)},
-					{Text: "🏷️ VLAN wählen", CallbackData: fmt.Sprintf("selvlan:%s", c.MACAddress)},
+					{Text: fmt.Sprintf("✅ Freigeben (VLAN %d)", vlan), CallbackData: fmt.Sprintf("app|%s|%d", c.MACAddress, vlan)},
+					{Text: "🏷️ VLAN wählen", CallbackData: fmt.Sprintf("selvlan|%s", c.MACAddress)},
 				},
 				{
-					{Text: "🚫 Sperren", CallbackData: fmt.Sprintf("blk:%s", c.MACAddress)},
+					{Text: "🚫 Sperren", CallbackData: fmt.Sprintf("blk|%s", c.MACAddress)},
 				},
 			}
 			_ = tg.SendMessage(ctx, chatID, msg, buttons)
@@ -640,7 +696,12 @@ func (tg *TelegramClient) handleCommand(ctx context.Context, chatID int64, cmdTe
 		}
 
 		c.VLANID = &vlanID
-		_ = tg.db.UpdateClient(c)
+		if err := tg.db.UpdateClient(c); err != nil {
+			log.Printf("[Telegram Bot] UpdateClient (/vlan) failed for %s: %v", normMAC, err)
+			_ = tg.SendMessage(ctx, chatID, fmt.Sprintf("Fehler beim Speichern von VLAN %d für <code>%s</code>.", vlanID, normMAC), nil)
+			return
+		}
+		tg.notifyClientChanged()
 		_ = tg.SendMessage(ctx, chatID, fmt.Sprintf("✓ Client <code>%s</code> erfolgreich zu <b>VLAN %d</b> zugewiesen.", normMAC, vlanID), nil)
 
 	case "/block":
@@ -659,7 +720,12 @@ func (tg *TelegramClient) handleCommand(ctx context.Context, chatID int64, cmdTe
 			return
 		}
 		c.Status = models.ClientStatusDisabled
-		_ = tg.db.UpdateClient(c)
+		if err := tg.db.UpdateClient(c); err != nil {
+			log.Printf("[Telegram Bot] UpdateClient (/block) failed for %s: %v", normMAC, err)
+			_ = tg.SendMessage(ctx, chatID, fmt.Sprintf("Fehler beim Sperren von <code>%s</code>.", normMAC), nil)
+			return
+		}
+		tg.notifyClientChanged()
 		_ = tg.SendMessage(ctx, chatID, fmt.Sprintf("🚫 Client <code>%s</code> gesperrt (Status: Disabled).", normMAC), nil)
 
 	default:

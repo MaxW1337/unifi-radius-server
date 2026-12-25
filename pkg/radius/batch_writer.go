@@ -17,12 +17,18 @@ type lastSeenItem struct {
 // BatchWriter buffers database writes (auth logs, last seen timestamps, pending clients)
 // and flushes them in bulk transactions to eliminate SQLite write contention.
 type BatchWriter struct {
-	db            *database.DB
-	logQueue      chan *models.AuthLog
-	lastSeenQueue chan lastSeenItem
-	pendingQueue  chan *models.Client
-	stopChan      chan struct{}
-	wg            sync.WaitGroup
+	db             *database.DB
+	logQueue       chan *models.AuthLog
+	lastSeenQueue  chan lastSeenItem
+	pendingQueue   chan *models.Client
+	onPendingSaved func(*models.Client)
+	stopChan       chan struct{}
+	wg             sync.WaitGroup
+}
+
+// SetOnPendingSaved registers a callback invoked after a pending client is persisted to SQLite.
+func (bw *BatchWriter) SetOnPendingSaved(fn func(*models.Client)) {
+	bw.onPendingSaved = fn
 }
 
 // NewBatchWriter initializes the asynchronous batch writer.
@@ -190,7 +196,14 @@ func (bw *BatchWriter) flushLastSeen(batch map[int64]time.Time) {
 func (bw *BatchWriter) flushPending(batch []*models.Client) {
 	for _, c := range batch {
 		if c.MACAddress != "" {
-			_, _ = bw.db.UpsertPendingMABClient(c.MACAddress, *c.VLANID, c.UniFiName, c.UniFiVendor)
+			defaultVLAN := 0
+			if c.VLANID != nil {
+				defaultVLAN = *c.VLANID
+			}
+			saved, err := bw.db.UpsertPendingMABClient(c.MACAddress, defaultVLAN, c.UniFiName, c.UniFiVendor)
+			if err == nil && saved != nil && bw.onPendingSaved != nil {
+				bw.onPendingSaved(saved)
+			}
 		}
 	}
 }

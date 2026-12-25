@@ -28,14 +28,26 @@ const (
 
 // DiscordClient implements a 2-way Discord Bot with Rich Embeds, Action Buttons, and Gateway interaction handling.
 type DiscordClient struct {
-	token      string
-	channelID  string
-	db         *database.DB
-	syncSvc    *unifi.SyncService
-	httpClient *http.Client
-	wsConn     *websocket.Conn
-	wsMu       sync.Mutex
-	stopChan   chan struct{}
+	token           string
+	channelID       string
+	db              *database.DB
+	syncSvc         *unifi.SyncService
+	httpClient      *http.Client
+	wsConn          *websocket.Conn
+	wsMu            sync.Mutex
+	stopChan        chan struct{}
+	onClientChanged func()
+}
+
+// SetOnClientChanged registers a callback invoked after a client record is updated in SQLite.
+func (dc *DiscordClient) SetOnClientChanged(fn func()) {
+	dc.onClientChanged = fn
+}
+
+func (dc *DiscordClient) notifyClientChanged() {
+	if dc.onClientChanged != nil {
+		dc.onClientChanged()
+	}
 }
 
 // NewDiscordClient initializes the Discord Bot client.
@@ -114,9 +126,13 @@ func (dc *DiscordClient) SendEmbedMessage(ctx context.Context, ev NotificationEv
 		})
 	}
 	if ev.VLANID != nil {
+		vlanDisplay := fmt.Sprintf("%d", *ev.VLANID)
+		if ev.VLANName != "" {
+			vlanDisplay = fmt.Sprintf("%d (%s)", *ev.VLANID, ev.VLANName)
+		}
 		fields = append(fields, map[string]interface{}{
 			"name":   "VLAN",
-			"value":  fmt.Sprintf("%d (%s)", *ev.VLANID, ev.VLANName),
+			"value":  vlanDisplay,
 			"inline": true,
 		})
 	}
@@ -136,37 +152,81 @@ func (dc *DiscordClient) SendEmbedMessage(ctx context.Context, ev NotificationEv
 		"embeds": []interface{}{embed},
 	}
 
-	// Add interactive buttons if this is an unapproved pending device
+	// Add interactive VLAN select menu and buttons if this is an unapproved pending device
 	if ev.Type == EventPendingDevice && ev.ClientMAC != "" {
 		vlan := 1
-		if ev.VLANID != nil {
+		if ev.VLANID != nil && *ev.VLANID > 0 {
 			vlan = *ev.VLANID
 		}
-		components := []map[string]interface{}{
-			{
-				"type": 1, // Action Row
-				"components": []map[string]interface{}{
-					{
-						"type":      2, // Button
-						"style":     3, // Success / Green
-						"label":     fmt.Sprintf("Freigeben (VLAN %d)", vlan),
-						"custom_id": fmt.Sprintf("app|%s|%d", ev.ClientMAC, vlan),
+		components := []map[string]interface{}{}
+		if dc.db != nil {
+			if vlans, err := dc.db.ListVLANs(); err == nil && len(vlans) > 0 {
+				maxOpts := len(vlans)
+				if maxOpts > 25 {
+					maxOpts = 25 // Discord select menu limit
+				}
+				options := make([]map[string]interface{}, 0, maxOpts)
+				for i := 0; i < maxOpts; i++ {
+					v := vlans[i]
+					label := fmt.Sprintf("VLAN %d", v.VLANID)
+					if v.Name != "" {
+						label = fmt.Sprintf("VLAN %d - %s", v.VLANID, v.Name)
+					}
+					if len(label) > 100 {
+						label = label[:100]
+					}
+					opt := map[string]interface{}{
+						"label": label,
+						"value": strconv.Itoa(v.VLANID),
+					}
+					if v.Subnet != "" {
+						desc := v.Subnet
+						if len(desc) > 100 {
+							desc = desc[:100]
+						}
+						opt["description"] = desc
+					}
+					if v.VLANID == vlan {
+						opt["default"] = true
+					}
+					options = append(options, opt)
+				}
+				components = append(components, map[string]interface{}{
+					"type": 1, // Action Row
+					"components": []map[string]interface{}{
+						{
+							"type":        3, // String Select Menu
+							"custom_id":   fmt.Sprintf("selvlan|%s", ev.ClientMAC),
+							"placeholder": "VLAN wählen & direkt freigeben...",
+							"options":     options,
+						},
 					},
-					{
-						"type":      2, // Button
-						"style":     4, // Danger / Red
-						"label":     "Sperren",
-						"custom_id": fmt.Sprintf("blk|%s", ev.ClientMAC),
-					},
-					{
-						"type":      2, // Button
-						"style":     2, // Secondary / Grey
-						"label":     "Reconnect",
-						"custom_id": fmt.Sprintf("kck|%s", ev.ClientMAC),
-					},
+				})
+			}
+		}
+		components = append(components, map[string]interface{}{
+			"type": 1, // Action Row
+			"components": []map[string]interface{}{
+				{
+					"type":      2, // Button
+					"style":     3, // Success / Green
+					"label":     fmt.Sprintf("Freigeben (VLAN %d)", vlan),
+					"custom_id": fmt.Sprintf("app|%s|%d", ev.ClientMAC, vlan),
+				},
+				{
+					"type":      2, // Button
+					"style":     4, // Danger / Red
+					"label":     "Sperren",
+					"custom_id": fmt.Sprintf("blk|%s", ev.ClientMAC),
+				},
+				{
+					"type":      2, // Button
+					"style":     2, // Secondary / Grey
+					"label":     "Reconnect",
+					"custom_id": fmt.Sprintf("kck|%s", ev.ClientMAC),
 				},
 			},
-		}
+		})
 		payload["components"] = components
 	}
 
@@ -303,7 +363,8 @@ func (dc *DiscordClient) handleInteraction(data json.RawMessage) {
 		Type      int    `json:"type"` // 3 = Message Component
 		ChannelID string `json:"channel_id"`
 		Data      struct {
-			CustomID string `json:"custom_id"`
+			CustomID string   `json:"custom_id"`
+			Values   []string `json:"values"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(data, &interaction); err != nil {
@@ -321,24 +382,27 @@ func (dc *DiscordClient) handleInteraction(data json.RawMessage) {
 
 	switch action {
 	case "app":
-		// app:<mac>:<vlan>
+		// app|<mac>|<vlan>
 		if len(parts) >= 3 && dc.db != nil {
 			mac := parts[1]
 			vlanID, _ := strconv.Atoi(parts[2])
-			normMAC, err := utils.NormalizeMAC(mac)
-			if err == nil {
-				c, err := dc.db.GetClientByMAC(normMAC)
-				if err == nil && c != nil {
-					c.Status = models.ClientStatusActive
-					c.VLANID = &vlanID
-					_ = dc.db.UpdateClient(c)
-					respText = fmt.Sprintf("✅ Client `%s` erfolgreich freigegeben für VLAN %d!", normMAC, vlanID)
-				}
+			respText = dc.approveClientWithVLAN(mac, vlanID)
+		}
+
+	case "selvlan":
+		// selvlan|<mac> with selected value in data.values[0]
+		if len(parts) >= 2 && len(interaction.Data.Values) > 0 && dc.db != nil {
+			mac := parts[1]
+			vlanID, err := strconv.Atoi(interaction.Data.Values[0])
+			if err != nil {
+				respText = "Ungültige VLAN-Auswahl."
+			} else {
+				respText = dc.approveClientWithVLAN(mac, vlanID)
 			}
 		}
 
 	case "blk":
-		// blk:<mac>
+		// blk|<mac>
 		if len(parts) >= 2 && dc.db != nil {
 			mac := parts[1]
 			normMAC, err := utils.NormalizeMAC(mac)
@@ -346,8 +410,13 @@ func (dc *DiscordClient) handleInteraction(data json.RawMessage) {
 				c, err := dc.db.GetClientByMAC(normMAC)
 				if err == nil && c != nil {
 					c.Status = models.ClientStatusDisabled
-					_ = dc.db.UpdateClient(c)
-					respText = fmt.Sprintf("🚫 Client `%s` gesperrt (Disabled).", normMAC)
+					if err := dc.db.UpdateClient(c); err != nil {
+						log.Printf("[Discord Bot] UpdateClient (block) failed for %s: %v", normMAC, err)
+						respText = fmt.Sprintf("❌ Fehler beim Sperren von `%s`.", normMAC)
+					} else {
+						dc.notifyClientChanged()
+						respText = fmt.Sprintf("🚫 Client `%s` gesperrt (Disabled).", normMAC)
+					}
 				}
 			}
 		}
@@ -362,11 +431,42 @@ func (dc *DiscordClient) handleInteraction(data json.RawMessage) {
 	dc.respondInteraction(interaction.ID, interaction.Token, respText)
 }
 
+func (dc *DiscordClient) approveClientWithVLAN(mac string, vlanID int) string {
+	normMAC, err := utils.NormalizeMAC(mac)
+	if err != nil {
+		return "❌ Ungültige MAC-Adresse."
+	}
+	c, err := dc.db.GetClientByMAC(normMAC)
+	if err != nil || c == nil {
+		return fmt.Sprintf("❌ Client `%s` nicht gefunden.", normMAC)
+	}
+	c.Status = models.ClientStatusActive
+	if vlanID > 0 {
+		v := vlanID
+		c.VLANID = &v
+	} else {
+		c.VLANID = nil
+	}
+	if err := dc.db.UpdateClient(c); err != nil {
+		log.Printf("[Discord Bot] UpdateClient (approve) failed for %s: %v", normMAC, err)
+		return fmt.Sprintf("❌ Fehler beim Freigeben von `%s`.", normMAC)
+	}
+	dc.notifyClientChanged()
+
+	vlanLabel := fmt.Sprintf("VLAN %d", vlanID)
+	if vlanID <= 0 {
+		vlanLabel = "Default VLAN"
+	} else if v, vErr := dc.db.GetVLAN(vlanID); vErr == nil && v != nil && v.Name != "" {
+		vlanLabel = fmt.Sprintf("VLAN %d (%s)", vlanID, v.Name)
+	}
+	return fmt.Sprintf("✅ Client `%s` erfolgreich freigegeben für **%s**!", normMAC, vlanLabel)
+}
+
 func (dc *DiscordClient) respondInteraction(id, token, content string) {
 	url := fmt.Sprintf("%s/interactions/%s/%s/callback", discordAPIURL, id, token)
 	payload := map[string]interface{}{
 		"type": 4, // ChannelMessageWithSource
-		"d": map[string]interface{}{
+		"data": map[string]interface{}{
 			"content": content,
 		},
 	}

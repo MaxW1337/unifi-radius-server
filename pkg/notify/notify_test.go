@@ -133,3 +133,141 @@ func TestTelegramAuthorizationAndCommands(t *testing.T) {
 		t.Errorf("Expected status disabled, got %s", blocked.Status)
 	}
 }
+
+func TestBotOnClientChangedAndPendingButtons(t *testing.T) {
+	db, err := database.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open DB failed: %v", err)
+	}
+	defer db.Close()
+
+	_ = db.ReplaceVLANs([]models.VLAN{
+		{VLANID: 1, Name: "Default"},
+		{VLANID: 20, Name: "IoT", Subnet: "192.168.20.0/24"},
+		{VLANID: 30, Name: "Work"},
+	})
+
+	defVLAN := 1
+	_ = db.CreateClient(&models.Client{
+		MACAddress: "AA:BB:CC:DD:EE:02",
+		Status:     models.ClientStatusPending,
+		VLANID:     &defVLAN,
+	})
+
+	reloadCalls := 0
+	tg, err := NewTelegramClient("dummy_token", "12345", db, nil)
+	if err != nil {
+		t.Fatalf("NewTelegramClient failed: %v", err)
+	}
+	tg.SetOnClientChanged(func() { reloadCalls++ })
+
+	// Approve with VLAN 20 via Telegram callback
+	tg.handleCallback(context.Background(), "cb_app", 0, 0, "app|AA:BB:CC:DD:EE:02|20")
+	if reloadCalls != 1 {
+		t.Errorf("Expected onClientChanged to be called once on Telegram approve, got %d", reloadCalls)
+	}
+	c, _ := db.GetClientByMAC("AA:BB:CC:DD:EE:02")
+	if c.Status != models.ClientStatusActive || c.VLANID == nil || *c.VLANID != 20 {
+		t.Fatalf("Expected active client in VLAN 20, got status=%s vlan=%v", c.Status, c.VLANID)
+	}
+
+	// Change VLAN via /vlan command
+	tg.handleCommand(context.Background(), 12345, "/vlan AA:BB:CC:DD:EE:02 30")
+	if reloadCalls != 2 {
+		t.Errorf("Expected onClientChanged to be called on /vlan, got %d", reloadCalls)
+	}
+	c, _ = db.GetClientByMAC("AA:BB:CC:DD:EE:02")
+	if c.VLANID == nil || *c.VLANID != 30 {
+		t.Fatalf("Expected VLAN 30 after /vlan, got %v", c.VLANID)
+	}
+
+	// Discord select menu approval
+	_ = db.CreateClient(&models.Client{
+		MACAddress: "AA:BB:CC:DD:EE:03",
+		Status:     models.ClientStatusPending,
+		VLANID:     &defVLAN,
+	})
+	dc, err := NewDiscordClient("dummy_token", "chan1", db, nil)
+	if err != nil {
+		t.Fatalf("NewDiscordClient failed: %v", err)
+	}
+	dcReloadCalls := 0
+	dc.SetOnClientChanged(func() { dcReloadCalls++ })
+
+	rawInteraction := []byte(`{"id":"1","token":"tok","type":3,"channel_id":"chan1","data":{"custom_id":"selvlan|AA:BB:CC:DD:EE:03","values":["20"]}}`)
+	dc.handleInteraction(rawInteraction)
+	if dcReloadCalls != 1 {
+		t.Errorf("Expected Discord onClientChanged to be called once on selvlan, got %d", dcReloadCalls)
+	}
+	c3, _ := db.GetClientByMAC("AA:BB:CC:DD:EE:03")
+	if c3.Status != models.ClientStatusActive || c3.VLANID == nil || *c3.VLANID != 20 {
+		t.Fatalf("Expected Discord approved client active in VLAN 20, got status=%s vlan=%v", c3.Status, c3.VLANID)
+	}
+}
+
+func TestDiscordPendingMessageIncludesVLANSelectMenu(t *testing.T) {
+	db, err := database.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open DB failed: %v", err)
+	}
+	defer db.Close()
+
+	_ = db.ReplaceVLANs([]models.VLAN{
+		{VLANID: 1, Name: "Default"},
+		{VLANID: 20, Name: "IoT", Subnet: "192.168.20.0/24"},
+	})
+
+	var captured map[string]interface{}
+	mockDiscord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&captured)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer mockDiscord.Close()
+
+	dc, _ := NewDiscordClient("dummy_token", "chan1", db, nil)
+	dc.httpClient = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			reqCopy := req.Clone(req.Context())
+			reqCopy.URL.Scheme = "http"
+			reqCopy.URL.Host = mockDiscord.Listener.Addr().String()
+			return http.DefaultTransport.RoundTrip(reqCopy)
+		}),
+	}
+
+	vlan := 1
+	ev := NotificationEvent{
+		Type:      EventPendingDevice,
+		Title:     "Neues Gerät",
+		Message:   "Test",
+		ClientMAC: "AA:BB:CC:DD:EE:04",
+		VLANID:    &vlan,
+		Timestamp: time.Now(),
+	}
+	if err := dc.SendEmbedMessage(context.Background(), ev); err != nil {
+		t.Fatalf("SendEmbedMessage failed: %v", err)
+	}
+
+	components, ok := captured["components"].([]interface{})
+	if !ok || len(components) != 2 {
+		t.Fatalf("Expected 2 Discord action rows (select menu + buttons), got %#v", captured["components"])
+	}
+	firstRow := components[0].(map[string]interface{})
+	rowComps := firstRow["components"].([]interface{})
+	selectMenu := rowComps[0].(map[string]interface{})
+	if int(selectMenu["type"].(float64)) != 3 {
+		t.Errorf("Expected String Select Menu (type 3), got %v", selectMenu["type"])
+	}
+	if selectMenu["custom_id"] != "selvlan|AA:BB:CC:DD:EE:04" {
+		t.Errorf("Unexpected custom_id: %v", selectMenu["custom_id"])
+	}
+	opts := selectMenu["options"].([]interface{})
+	if len(opts) != 2 {
+		t.Errorf("Expected 2 VLAN options, got %d", len(opts))
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}

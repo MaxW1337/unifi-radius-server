@@ -554,4 +554,104 @@ func TestNASPortAndNASNameExtraction(t *testing.T) {
 	}
 }
 
+func TestPendingClientApprovalAndVLANReload(t *testing.T) {
+	db, err := database.Open(":memory:")
+	if err != nil {
+		t.Fatalf("database.Open failed: %v", err)
+	}
+	defer db.Close()
+
+	settings, _ := db.GetSettings()
+	settings.DefaultAllowVLAN = 10
+	settings.UnknownMABPolicy = models.PolicyRejectAndLog
+	settings.GlobalSharedSecret = "reload_test_secret"
+	if err := db.UpdateSettings(settings); err != nil {
+		t.Fatalf("UpdateSettings failed: %v", err)
+	}
+
+	bus := eventbus.NewBus(50)
+	authChan, unsub := bus.SubscribeAuth()
+	defer unsub()
+
+	testPort := 18131
+	srv := NewServer(db, bus, testPort)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Server.Start failed: %v", err)
+	}
+	defer srv.Stop()
+	time.Sleep(50 * time.Millisecond)
+
+	serverAddr, _ := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", testPort))
+	clientConn, err := net.DialUDP("udp", nil, serverAddr)
+	if err != nil {
+		t.Fatalf("DialUDP failed: %v", err)
+	}
+	defer clientConn.Close()
+	clientConn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	sendReq := func(id byte) (*Packet, models.AuthLog) {
+		req := &Packet{Code: CodeAccessRequest, Identifier: id}
+		_, _ = rand.Read(req.Authenticator[:])
+		req.AddString(AttrCallingStationID, "DE:AD:BE:EF:00:01")
+		raw, _ := req.Encode([]byte("reload_test_secret"))
+		if _, err := clientConn.Write(raw); err != nil {
+			t.Fatalf("Write failed: %v", err)
+		}
+		buf := make([]byte, 1024)
+		n, err := clientConn.Read(buf)
+		if err != nil {
+			t.Fatalf("Read failed: %v", err)
+		}
+		resp, err := ParsePacket(buf[:n])
+		if err != nil {
+			t.Fatalf("ParsePacket failed: %v", err)
+		}
+		ev := <-authChan
+		return resp, ev
+	}
+
+	// 1. First request -> unknown MAC recorded as pending and rejected
+	resp1, _ := sendReq(1)
+	if resp1.Code != CodeAccessReject {
+		t.Fatalf("Expected REJECT for unknown MAC, got %d", resp1.Code)
+	}
+	time.Sleep(200 * time.Millisecond)
+
+	// Verify cache received real DB ID after batchWriter flush
+	cachedPending, found := srv.cache.LookupClientByMAC("DE:AD:BE:EF:00:01")
+	if !found || cachedPending.ID <= 0 {
+		t.Fatalf("Expected cached pending client with persisted DB ID > 0, got found=%v client=%+v", found, cachedPending)
+	}
+
+	// 2. Approve client and assign VLAN 42 in DB, then reload cache
+	dbClient, err := db.GetClientByMAC("DE:AD:BE:EF:00:01")
+	if err != nil {
+		t.Fatalf("GetClientByMAC failed: %v", err)
+	}
+	vlan42 := 42
+	dbClient.Status = models.ClientStatusActive
+	dbClient.VLANID = &vlan42
+	if err := db.UpdateClient(dbClient); err != nil {
+		t.Fatalf("UpdateClient failed: %v", err)
+	}
+	if err := srv.ReloadCache(); err != nil {
+		t.Fatalf("ReloadCache failed: %v", err)
+	}
+
+	// 3. Next request must ACCEPT with VLAN 42 and NOT be treated as pending
+	resp2, ev2 := sendReq(2)
+	if resp2.Code != CodeAccessAccept {
+		t.Fatalf("Expected ACCEPT after approval + cache reload, got %d (reason=%s)", resp2.Code, ev2.Reason)
+	}
+	if got := resp2.GetString(AttrTunnelPrivateGroupID); got != "42" {
+		t.Errorf("Expected VLAN 42, got %q", got)
+	}
+	if contains(ev2.Reason, "pending") || contains(ev2.Reason, "Pending") {
+		t.Errorf("Approved client reason should not mention pending, got %q", ev2.Reason)
+	}
+}
+
 

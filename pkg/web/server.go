@@ -166,6 +166,12 @@ func NewServer(db *database.DB, bus *eventbus.Bus, syncSvc *unifi.SyncService, p
 		"containsNewline": func(s string) bool {
 			return strings.Contains(s, "\n")
 		},
+		"derefInt": func(p *int) int {
+			if p == nil {
+				return 0
+			}
+			return *p
+		},
 	}
 
 	pages := make(map[string]*template.Template)
@@ -216,11 +222,13 @@ func NewServer(db *database.DB, bus *eventbus.Bus, syncSvc *unifi.SyncService, p
 
 	if syncSvc != nil {
 		syncSvc.SetBus(bus)
+		syncSvc.SetOnSyncComplete(s.reloadRadiusCache)
 	}
 
 	s.defense = security.NewDefenseManager(db, bus, s.notifySvc, s)
 	if s.notifySvc != nil {
 		s.notifySvc.SetSecurityManager(s.defense)
+		s.notifySvc.SetOnClientChanged(s.reloadRadiusCache)
 	}
 
 	mux := http.NewServeMux()
@@ -327,11 +335,26 @@ func NewServer(db *database.DB, bus *eventbus.Bus, syncSvc *unifi.SyncService, p
 	return s, nil
 }
 
+// reloadRadiusCache refreshes the RADIUS server's in-memory cache from SQLite if attached.
+func (s *Server) reloadRadiusCache() {
+	if s.radiusSrv != nil {
+		if err := s.radiusSrv.ReloadCache(); err != nil {
+			s.publishLog(eventbus.LogLevelWarn, "RADIUS", fmt.Sprintf("Cache-Reload fehlgeschlagen: %v", err))
+		}
+	}
+}
+
 // SetRadiusServer sets or overrides the RADIUS engine reference.
 func (s *Server) SetRadiusServer(r *radius.Server) {
 	s.radiusSrv = r
 	if s.radiusSrv != nil && s.defense != nil {
 		s.radiusSrv.SetDefenseManager(s.defense)
+	}
+	if s.notifySvc != nil {
+		s.notifySvc.SetOnClientChanged(s.reloadRadiusCache)
+	}
+	if s.syncSvc != nil {
+		s.syncSvc.SetOnSyncComplete(s.reloadRadiusCache)
 	}
 }
 
@@ -348,6 +371,9 @@ func (s *Server) DefenseManager() *security.DefenseManager {
 // SetNotifyService sets or overrides the notification service.
 func (s *Server) SetNotifyService(n *notify.Service) {
 	s.notifySvc = n
+	if n != nil {
+		n.SetOnClientChanged(s.reloadRadiusCache)
+	}
 	if s.defense != nil {
 		s.defense.SetDispatcher(n)
 		if n != nil {
@@ -831,7 +857,11 @@ func (s *Server) handleCreateClient(w http.ResponseWriter, r *http.Request) {
 		c.AuthType = models.AuthTypeMAB
 	}
 
-	_ = s.db.CreateClient(c)
+	if err := s.db.CreateClient(c); err != nil {
+		s.publishLog(eventbus.LogLevelError, "CLIENTS", fmt.Sprintf("Fehler beim Erstellen des Clients: %v", err))
+	} else {
+		s.reloadRadiusCache()
+	}
 	http.Redirect(w, r, "/clients", http.StatusSeeOther)
 }
 
@@ -878,7 +908,11 @@ func (s *Server) handleUpdateClient(w http.ResponseWriter, r *http.Request) {
 		c.VLANID = nil
 	}
 
-	_ = s.db.UpdateClient(c)
+	if err := s.db.UpdateClient(c); err != nil {
+		s.publishLog(eventbus.LogLevelError, "CLIENTS", fmt.Sprintf("Fehler beim Aktualisieren von Client %d: %v", c.ID, err))
+	} else {
+		s.reloadRadiusCache()
+	}
 
 	reconnect := r.FormValue("reconnect")
 	settings, _ := s.db.GetSettings()
@@ -1070,7 +1104,9 @@ func (s *Server) executePortRestartOrReconnect(c *models.Client) {
 					c.UniFiSwitchName = info.SwitchName
 				}
 				c.UniFiIsWired = info.IsWired
-				_ = s.db.UpdateClient(c)
+				if err := s.db.UpdateClient(c); err == nil {
+					s.reloadRadiusCache()
+				}
 			}
 		}
 	}
@@ -1122,15 +1158,31 @@ func (s *Server) handleApproveClient(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		return
 	}
+	_ = r.ParseForm()
 	id, _ := strconv.ParseInt(r.FormValue("id"), 10, 64)
 	c, err := s.db.GetClientByID(id)
 	if err == nil {
 		c.Status = models.ClientStatusActive
-		_ = s.db.UpdateClient(c)
 
-		settings, _ := s.db.GetSettings()
-		if settings != nil && settings.AutoDisconnectOnChange {
-			go s.executePortRestartOrReconnect(c)
+		if r.Form.Has("vlan_id") {
+			vlanStr := strings.TrimSpace(r.FormValue("vlan_id"))
+			if vlanStr == "" {
+				c.VLANID = nil
+			} else if v, parseErr := strconv.Atoi(vlanStr); parseErr == nil && v > 0 {
+				c.VLANID = &v
+			} else {
+				c.VLANID = nil
+			}
+		}
+
+		if updErr := s.db.UpdateClient(c); updErr != nil {
+			s.publishLog(eventbus.LogLevelError, "CLIENTS", fmt.Sprintf("Fehler beim Freigeben von Client %d: %v", id, updErr))
+		} else {
+			s.reloadRadiusCache()
+			settings, _ := s.db.GetSettings()
+			if settings != nil && settings.AutoDisconnectOnChange {
+				go s.executePortRestartOrReconnect(c)
+			}
 		}
 	}
 	http.Redirect(w, r, "/clients", http.StatusSeeOther)
@@ -1142,7 +1194,11 @@ func (s *Server) handleDeleteClient(w http.ResponseWriter, r *http.Request) {
 	}
 	id, _ := strconv.ParseInt(r.FormValue("id"), 10, 64)
 	c, _ := s.db.GetClientByID(id)
-	_ = s.db.DeleteClient(id)
+	if err := s.db.DeleteClient(id); err != nil {
+		s.publishLog(eventbus.LogLevelError, "CLIENTS", fmt.Sprintf("Fehler beim Löschen von Client %d: %v", id, err))
+	} else {
+		s.reloadRadiusCache()
+	}
 
 	if c != nil && c.MACAddress != "" {
 		settings, _ := s.db.GetSettings()
@@ -1256,13 +1312,15 @@ func (s *Server) handleIssueCert(w http.ResponseWriter, r *http.Request) {
 	// Pre-create or associate client
 	existing, _ := s.db.GetClientByUsername(commonName)
 	if existing == nil {
-		_ = s.db.CreateClient(&models.Client{
+		if err := s.db.CreateClient(&models.Client{
 			Username:    commonName,
 			AuthType:    models.AuthTypeEAPTLS,
 			Status:      models.ClientStatusActive,
 			CertSerial:  serial,
 			Description: fmt.Sprintf("802.1X Cert Client (SSID: %s)", ssid),
-		})
+		}); err == nil {
+			s.reloadRadiusCache()
+		}
 	}
 
 	http.Redirect(w, r, "/certificates", http.StatusSeeOther)
@@ -1866,6 +1924,7 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = s.db.UpdateSettings(settings)
+	s.reloadRadiusCache()
 
 	if s.notifySvc != nil {
 		_ = s.notifySvc.Reload()
@@ -2243,6 +2302,7 @@ func (s *Server) handlePerformMigration(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	s.reloadRadiusCache()
 	if s.syncSvc != nil {
 		s.syncSvc.TriggerSync()
 	}
@@ -2698,6 +2758,7 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.reloadRadiusCache()
 	s.publishLog(eventbus.LogLevelInfo, "SYSTEM", "Datenbank-Backup erfolgreich wiederhergestellt.")
 	http.Redirect(w, r, "/settings?restored=1", http.StatusSeeOther)
 }
