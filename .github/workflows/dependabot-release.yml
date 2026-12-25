@@ -1,0 +1,76 @@
+name: Auto-Release on Dependabot Merge
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dependabot-auto-release
+  cancel-in-progress: false
+
+jobs:
+  bump-and-tag:
+    name: Patch Bump & Tag (Dependabot)
+    if: >
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    outputs:
+      new_tag: ${{ steps.bump.outputs.new_tag }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Bump Patch Version & Push Tag
+        id: bump
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          CURRENT=$(tr -d '[:space:]' < VERSION)
+          if [[ ! "$CURRENT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Unexpected VERSION format: '$CURRENT'" >&2
+            exit 1
+          fi
+
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
+          NEXT="${MAJOR}.${MINOR}.$((PATCH + 1))"
+          TAG="v${NEXT}"
+
+          echo "Bumping version from ${CURRENT} to ${NEXT} (tag ${TAG})"
+          printf '%s\n' "$NEXT" > VERSION
+          sed -i "s/const Version = \".*\"/const Version = \"${NEXT}\"/" pkg/version/version.go
+
+          go test ./pkg/version/...
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add VERSION pkg/version/version.go
+          git commit -m "chore(release): bump version to ${TAG} (dependabot #${PR_NUMBER})"
+          git tag -a "${TAG}" -m "Release ${TAG}: ${PR_TITLE} (dependabot #${PR_NUMBER})"
+          git push origin main "${TAG}"
+
+          echo "new_tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+  call-release:
+    name: Build & Publish Release
+    needs: bump-and-tag
+    uses: ./.github/workflows/release.yml
+    permissions:
+      contents: write
+    with:
+      tag: ${{ needs.bump-and-tag.outputs.new_tag }}
